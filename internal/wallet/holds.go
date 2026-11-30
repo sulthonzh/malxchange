@@ -68,10 +68,14 @@ func settleHold(ctx context.Context, tx pgx.Tx, orderID string, consumed decimal
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		// No open hold: a fill for an order wallet never froze (e.g. the
-		// freeze RPC raced the engine). The credit below still applies —
-		// the member must receive the proceeds.
-		return nil
+		// No open hold: a fill for an order the wallet never froze (or
+		// whose hold already released). Settling anyway would credit the
+		// proceeds while the frozen debit posts against whatever other
+		// funds the Member happens to have frozen — the aggregate CHECK
+		// passes and the drift stays silent (audit #112). Fail loudly:
+		// the batch rolls back and the fill is retried/quarantined by
+		// the consumer, never silently settled.
+		return fmt.Errorf("%w: order %s (fill against an unheld order)", ErrHoldNotFound, orderID)
 	}
 	// Guard the invariant: settled can never exceed the frozen amount.
 	var amount, settled string

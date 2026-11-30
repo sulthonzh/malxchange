@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -327,6 +328,71 @@ func TestSettlementFoldsExactlyOnce(t *testing.T) {
 	for _, f := range folds {
 		if !f.OK {
 			t.Errorf("fold broken for %s: ledger %s/%s journal %s/%s", f.Coin, f.LedgerAvail, f.LedgerFrozen, f.JournalAvail, f.JournalFrozen)
+		}
+	}
+}
+
+// TestFillAgainstUnheldOrderFailsLoudly is the audit #112 regression:
+// a Fill whose sell Order has no open hold must fail the settlement
+// batch even when the seller has OTHER funds frozen (the aggregate
+// frozen debit used to pass the CHECK against the unrelated hold and
+// the fill settled silently). Both sides are funded and the buy side
+// is properly held, per the review checklist's fixture rule.
+func TestFillAgainstUnheldOrderFailsLoudly(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	s.produce(events.TopicMemberRegister, "m-alice", events.MemberRegistered{MemberID: "alice"})
+	s.produce(events.TopicMemberRegister, "m-bob", events.MemberRegistered{MemberID: "bob"})
+	s.drain(t)
+	for _, f := range []struct{ m, c, amt string }{
+		{"alice", "USDT", "1000"}, {"bob", "BTC", "1"},
+	} {
+		if err := Credit(ctx, s.pool, f.m, f.c, KindAdjustment,
+			"test faucet", "it-faucet-unheld:"+f.m, money.MustParse(f.amt), "", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The buy side is held; the seller's only hold is an UNRELATED
+	// order — the fill's sell order was never frozen.
+	if err := Freeze(ctx, s.pool, "ob1", "alice", "BTC/USDT", "buy", "USDT", money.MustParse("10.00002")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Freeze(ctx, s.pool, "os-other", "bob", "BTC/USDT", "sell", "BTC", money.MustParse("0.5")); err != nil {
+		t.Fatal(err)
+	}
+
+	fill := events.TradeFill{
+		Market: "BTC/USDT", Seq: 9,
+		BuyOrderID: "ob1", SellOrderID: "os-missing",
+		BuyMemberID: "alice", SellMemberID: "bob", TakerSide: "buy",
+		Price: "50000.10", Amount: "0.0002", Turnover: "10.00002", BuyTurnover: "10.00002",
+		BuyFee: "0.0000002", SellFee: "0.01",
+	}
+	env, _, err := events.New(uuid.NewString(), "BTC/USDT", events.TopicTradeFill, time.Now().UTC(), fill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return SettleEnvelope(ctx, tx, env)
+	})
+	if !errors.Is(err, ErrHoldNotFound) {
+		t.Fatalf("settle fill against unheld order: err = %v, want ErrHoldNotFound", err)
+	}
+
+	// The batch rolled back: neither side moved, the unrelated hold is
+	// untouched, and the fold still holds.
+	_, aFrozen := s.balance(t, "alice", "USDT")
+	s.mustEqual(t, "alice USDT frozen after rollback", aFrozen, "10.00002")
+	bAvail, bFrozen := s.balance(t, "bob", "BTC")
+	s.mustEqual(t, "bob BTC avail after rollback", bAvail, "0.5")
+	s.mustEqual(t, "bob BTC frozen after rollback", bFrozen, "0.5")
+	folds, err := VerifyFold(ctx, s.pool, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range folds {
+		if !f.OK {
+			t.Errorf("fold broken for %s", f.Coin)
 		}
 	}
 }

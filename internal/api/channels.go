@@ -195,7 +195,7 @@ func (a *channelAPI) RegisterChannels(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/uc/channels/telegram/link", withMemberSession(a.pool, a.env, a.handleTelegramLink))
 	mux.HandleFunc("POST /api/uc/channels/telegram/code", withMemberSession(a.pool, a.env, a.handleTelegramCode))
 	mux.HandleFunc("POST /api/uc/channels/telegram/verify", withMemberSession(a.pool, a.env, a.handleTelegramVerify))
-	mux.HandleFunc("POST /api/uc/phone/code", withMemberSession(a.pool, a.env, a.handlePhoneCode))
+	mux.HandleFunc("POST /api/uc/phone/code", a.limitIP("code", a.env.rateLimitCodePerHour(), withMemberSession(a.pool, a.env, a.handlePhoneCode)))
 }
 
 // channelErrStatus maps the channel registry's errors onto admin-RPC
@@ -362,6 +362,7 @@ func (a *channelAPI) handleTelegramCode(w http.ResponseWriter, r *http.Request, 
 	}
 	var code string
 	var tooSoon bool
+	var capped bool
 	err = pgx.BeginFunc(r.Context(), a.pool, func(tx pgx.Tx) error {
 		recent, err := recentCode(r.Context(), tx, purposeTelegramVerify, s.MemberID, a.env.CodeCooldown)
 		if err != nil {
@@ -371,11 +372,24 @@ func (a *channelAPI) handleTelegramCode(w http.ResponseWriter, r *http.Request, 
 		if recent {
 			return nil
 		}
+		// Aggregate daily cap (audit issue #104), keyed by the account.
+		capped, err = a.consumeCodeBudget(r.Context(), s.MemberID)
+		if err != nil {
+			return err
+		}
+		if capped {
+			return nil
+		}
 		code, err = issueCode(r.Context(), tx, purposeTelegramVerify, s.MemberID, a.env.CodeTTL)
 		return err
 	})
 	if err != nil {
 		writeErr(w, a.log, err)
+		return
+	}
+	if capped {
+		WriteError(w, http.StatusTooManyRequests,
+			"Too many verification codes were requested today. Try again tomorrow.")
 		return
 	}
 	if tooSoon {
@@ -438,6 +452,7 @@ func (a *channelAPI) handlePhoneCode(w http.ResponseWriter, r *http.Request, s a
 	var creds ChannelCredentials
 	var code string
 	var tooSoon bool
+	var capped bool
 	err := pgx.BeginFunc(r.Context(), a.pool, func(tx pgx.Tx) error {
 		for _, name := range []string{ChannelSMS, ChannelWhatsApp} {
 			c, active, err := loadChannel(r.Context(), tx, name)
@@ -461,6 +476,16 @@ func (a *channelAPI) handlePhoneCode(w http.ResponseWriter, r *http.Request, s a
 		if recent {
 			return nil
 		}
+		// Aggregate daily cap (audit issue #104), keyed by the account —
+		// the SMS toll-fraud brake: one member cannot pump codes to
+		// unlimited distinct phones.
+		capped, err = a.consumeCodeBudget(r.Context(), s.MemberID)
+		if err != nil {
+			return err
+		}
+		if capped {
+			return nil
+		}
 		code, err = issueCode(r.Context(), tx, purposePhoneBind, req.Phone, a.env.CodeTTL)
 		return err
 	})
@@ -471,6 +496,9 @@ func (a *channelAPI) handlePhoneCode(w http.ResponseWriter, r *http.Request, s a
 	switch {
 	case channel == "":
 		WriteError(w, http.StatusConflict, "Phone codes are unavailable right now. Try again later.")
+	case capped:
+		WriteError(w, http.StatusTooManyRequests,
+			"Too many verification codes were requested today. Try again tomorrow.")
 	case tooSoon:
 		WriteError(w, http.StatusTooManyRequests,
 			"A verification code was just sent. Check your phone before requesting another.")

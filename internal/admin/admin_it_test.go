@@ -606,15 +606,13 @@ func TestLoginRequiresTOTPAndLocksAfterFiveFailures(t *testing.T) {
 	_ = sessionCookieOf(t, resp)
 }
 
-// TestEmployeeLoginConsumesTOTPStep pins login code consumption (audit
-// issue #103): the first login with a code passes, logging in again
-// TestEmployeeLoginTOTPReplayProtection pins the monotonic consumption
-// semantics (#103): the same code verifies again while its step is
-// current (two legitimate actions inside one 30-second step present the
-// same code), and a code from an older step than any already used is a
-// replay after the window moved on — refused exactly like a wrong code.
-// The window advance is simulated deterministically by bumping the
-// marker past the used step (no sleeps).
+// TestEmployeeLoginTOTPReplayProtection pins strict TOTP consumption
+// (audit issue #103): the first login with a code passes and consumes
+// its step; replaying the SAME code — still inside the +/-1-step
+// window — is refused exactly like a wrong code, and so is a code from
+// an older step after the window moved on. The window advance is
+// simulated deterministically by bumping the marker past the used
+// step (no sleeps).
 func TestEmployeeLoginTOTPReplayProtection(t *testing.T) {
 	s := newStack(t)
 	p := s.fullyProvisioned(t, "replay@it.test")
@@ -629,9 +627,10 @@ func TestEmployeeLoginTOTPReplayProtection(t *testing.T) {
 	}
 	_ = sessionCookieOf(t, resp)
 
-	// Same step, same code: a second legitimate action — allowed.
-	if status, _, raw := p.login(t, s, code); status != http.StatusOK {
-		t.Fatalf("same-step second login: %d %s, want 200", status, raw)
+	// Same step, same code: a replay — refused. Strict one-time
+	// consumption (#103): the step was consumed by the first login.
+	if status, _, raw := p.login(t, s, code); status != http.StatusUnauthorized {
+		t.Fatalf("same-step replayed code login: %d %s, want 401", status, raw)
 	}
 
 	// The window slides past the used step: the same code is now a

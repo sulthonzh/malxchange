@@ -775,7 +775,22 @@ func (g securityGate) VerifyAuthenticatorCode(ctx context.Context, memberID, cod
 	if err != nil {
 		return false, fmt.Errorf("api: gate authenticator secret: %w", err)
 	}
-	return auth.VerifyTOTP(secret, code, time.Now()), nil
+	step, ok := auth.VerifyTOTPStep(secret, code, time.Now())
+	if !ok {
+		return false, nil
+	}
+	// Advance the consumption marker strictly: a code from a step that
+	// is not newer than any already used — the same step replayed
+	// inside its window, or an older step after the window moved on —
+	// is refused. Strict one-time consumption per audit issue #103:
+	// reject steps <= stored.
+	tag, err := g.pool.Exec(ctx,
+		`UPDATE authenticator_bindings SET last_used_step = $2 WHERE member_id = $1 AND last_used_step < $2`,
+		memberID, int64(step))
+	if err != nil {
+		return false, fmt.Errorf("api: gate authenticator consume: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ---- admin internal RPCs ----

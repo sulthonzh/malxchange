@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"strings"
 
 	"github.com/shopspring/decimal"
 )
@@ -96,11 +95,6 @@ func FromTicks(ticks int64, quantum decimal.Decimal) decimal.Decimal {
 // dust (a fee flooring to zero) stays with the member.
 func Fee(base, rate decimal.Decimal, scale int32) decimal.Decimal {
 	return FloorTo(base.Mul(rate), scale)
-}
-
-// TrimScale renders d with trailing zeros removed but never changes value.
-func TrimScale(d decimal.Decimal) string {
-	return strings.TrimRight(strings.TrimRight(d.String(), "0"), ".")
 }
 
 // int64 bounds as decimals, for Ticks' overflow guard.

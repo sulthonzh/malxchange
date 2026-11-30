@@ -135,9 +135,6 @@ func (e *Engine) validatePlace(ctx context.Context, tx pgx.Tx, cfg MarketCfg, in
 	// place info rides on the wire command; rebuild the wire view from
 	// the engine input for the rule checks.
 	c := placeToWire(cfg, in)
-	if c == nil {
-		return "" // market-buy budget paths checked below
-	}
 	if c.Kind == "market" && !cfg.MarketOrders {
 		return "market orders are disabled on this market"
 	}

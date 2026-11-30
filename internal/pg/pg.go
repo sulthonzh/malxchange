@@ -17,7 +17,19 @@ import (
 // exists (the role holds CREATE on the database, granted by the Postgres
 // init script; schema creation is idempotent so it doubles for tests).
 func Connect(ctx context.Context, cfg config.PG) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, cfg.URL())
+	poolCfg, err := pgxpool.ParseConfig(cfg.URL())
+	if err != nil {
+		return nil, fmt.Errorf("pg: parse config: %w", err)
+	}
+	// Pool governance (audit issue #114): without a cap, pgx defaults to
+	// max(4, NumCPU) per service and the fleet oversubscribes Postgres'
+	// max_connections=100. config.Load defaults MAL_PG_MAX_CONNS to 8
+	// (5 services → 40); 0 here means a hand-built config.PG — leave the
+	// pgx default alone in that case.
+	if cfg.MaxConns > 0 {
+		poolCfg.MaxConns = cfg.MaxConns
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("pg: parse config: %w", err)
 	}

@@ -30,6 +30,26 @@ export function useApi() {
     : config.public.apiBaseUrl
 
   async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
+    const response = await rawFetch(path, options)
+    if (response.status === 204) {
+      return undefined as T
+    }
+    return (await response.json()) as T
+  }
+
+  // apiFetchPage is apiFetch for keyset-paged endpoints (the Journal
+  // records page, audit issue #102): the next page's opaque cursor
+  // rides the X-Next-Cursor response header; follow it with ?cursor=.
+  async function apiFetchPage<T>(
+    path: string,
+    options: FetchOptions = {},
+  ): Promise<{ data: T; nextCursor: string }> {
+    const response = await rawFetch(path, options)
+    const data = response.status === 204 ? (undefined as T) : ((await response.json()) as T)
+    return { data, nextCursor: response.headers.get('x-next-cursor') ?? '' }
+  }
+
+  async function rawFetch(path: string, options: FetchOptions): Promise<Response> {
     if (typeof apiBaseUrl !== 'string' || apiBaseUrl === '') {
       throw new ApiError(
         import.meta.server
@@ -59,13 +79,10 @@ export function useApi() {
     if (!response.ok) {
       throw new ApiError(await errorMessage(response), response.status)
     }
-    if (response.status === 204) {
-      return undefined as T
-    }
-    return (await response.json()) as T
+    return response
   }
 
-  return { apiFetch, apiBaseUrl }
+  return { apiFetch, apiFetchPage, apiBaseUrl }
 }
 
 async function errorMessage(response: Response): Promise<string> {

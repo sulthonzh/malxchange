@@ -35,6 +35,24 @@ export interface Depth {
   asks: BookLevel[]
 }
 
+// A market.plate publish carries only the sides that changed in the
+// engine batch: a side present as an empty array clears that side, a
+// side present as null keeps the last-known levels — the same
+// keep/clear contract the market projector applies, so a fully swept
+// side clears in the UI instead of leaving phantom levels (audit
+// issue #79).
+export function mergeDepth(
+  prev: Depth | null,
+  plate: { market: string; bids: BookLevel[] | null; asks: BookLevel[] | null },
+): Depth {
+  const prevSides = prev ?? { market: plate.market, bids: [], asks: [] }
+  return {
+    market: plate.market || prevSides.market,
+    bids: plate.bids ?? prevSides.bids,
+    asks: plate.asks ?? prevSides.asks,
+  }
+}
+
 export interface PublicTrade {
   id: string
   price: string
@@ -96,11 +114,11 @@ export function marketName(base: string, quote: string): string {
 
 /**
  * Resolves the /exchange/:pair route value against the market list.
- * The route keeps the legacy URL vocabulary (`base_quote`, and the
- * squashed `basequote` form legacy links used) — GLOSSARY's "pair"
- * ban covers new identifiers, not this pinned wire path — and a
- * renamed or delisted Market degrades to the first listed one instead
- * of a dead page.
+ * ADR-0003 waiver — the route keeps the legacy URL vocabulary
+ * (`base_quote`, and the squashed `basequote` form legacy links used);
+ * GLOSSARY's "pair" ban covers new identifiers, not this pinned wire
+ * path. A renamed or delisted Market degrades to the first listed one
+ * instead of a dead page.
  */
 export function marketFromRouteSlug(slug: string, markets: MarketInfo[]): MarketInfo | undefined {
   const normalized = slug.trim().toLowerCase()

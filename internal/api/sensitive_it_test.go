@@ -9,6 +9,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"regexp"
@@ -204,6 +205,52 @@ func TestAuthenticatorBindUnbindAndGate(t *testing.T) {
 	}
 	if got := s.security(token)["authenticatorBound"]; got != false {
 		t.Fatalf("authenticatorBound after unbind = %v", got)
+	}
+}
+
+// TestWithdrawalGateTOTPReplayProtection pins the member gate's strict
+// consumption (#103): the first verification of a code passes and
+// records the step; replaying the SAME code — still inside the +/-1
+// -step window — finds the step consumed and is refused, and so is a
+// code from an older step after the window moved on. The gated
+// withdrawal endpoint is only wired with the stub gate in the funds IT
+// harness, so the production securityGate is exercised directly over
+// the real api schema and binding row. The window advance is
+// simulated deterministically by bumping the marker past the used
+// step (no sleeps).
+func TestWithdrawalGateTOTPReplayProtection(t *testing.T) {
+	s := newStack(t)
+	email := "withdraw-gate@example.com"
+	token, memberID := s.register2(email, "the-password")
+	secret := s.bindAuthenticator(token, email)
+
+	gate := securityGate{pool: s.pool}
+	code, err := auth.TOTPCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := gate.VerifyAuthenticatorCode(context.Background(), memberID, code)
+	if err != nil || !ok {
+		t.Fatalf("first verification: ok=%v err=%v, want true/nil", ok, err)
+	}
+
+	// Same step, same code: a replay — refused. Strict one-time
+	// consumption (#103): the step was consumed by the first use.
+	ok, err = gate.VerifyAuthenticatorCode(context.Background(), memberID, code)
+	if err != nil || ok {
+		t.Fatalf("same-step replayed verification: ok=%v err=%v, want false/nil", ok, err)
+	}
+
+	// The window slides past the used step: the same code is a replay
+	// of an older step and must be refused.
+	if _, err := s.pool.Exec(context.Background(),
+		`UPDATE authenticator_bindings SET last_used_step = last_used_step + 1 WHERE member_id = $1`, memberID); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = gate.VerifyAuthenticatorCode(context.Background(), memberID, code)
+	if err != nil || ok {
+		t.Fatalf("older-step replayed verification: ok=%v err=%v, want false/nil", ok, err)
 	}
 }
 

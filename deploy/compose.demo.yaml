@@ -1,0 +1,12 @@
+# Demo/local overlay (issue #90): swaps the production ACME Caddyfile
+# for Caddyfile.demo, whose vhosts use Caddy's internal CA — browsers
+# will warn, which is exactly why this is an explicit opt-in and never
+# the default.
+#
+#   docker compose -f docker-compose.yaml -f compose.demo.yaml up -d
+services:
+  caddy:
+    volumes:
+      - ./Caddyfile.demo:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config

@@ -11,9 +11,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -352,5 +354,141 @@ func TestInboxDedupeAppliesExactlyOnce(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("credits applied %d times, want exactly 1", n)
+	}
+}
+
+// scriptedPublisher fails the first publish of one chosen envelope and
+// records every attempt and success in order.
+type scriptedPublisher struct {
+	mu       sync.Mutex
+	failID   string
+	failed   bool
+	attempts []string
+	success  []string
+}
+
+func (p *scriptedPublisher) Publish(_ context.Context, _, _ string, payload []byte) error {
+	e, err := events.Decode(payload)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.attempts = append(p.attempts, e.ID)
+	if e.ID == p.failID && !p.failed {
+		p.failed = true
+		return errors.New("scripted broker failure")
+	}
+	p.success = append(p.success, e.ID)
+	return nil
+}
+
+func (p *scriptedPublisher) snapshot() (attempts, success []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.attempts...), append([]string(nil), p.success...)
+}
+
+// TestOutboxPerKeyOrdering pins audit #80: same-key events publish in
+// enqueue order even when the head's first publish fails and backs
+// off — later same-key rows are deferred, never allowed to pass it,
+// while other keys flow freely. The three same-key rows are enqueued
+// in ONE transaction, so they share created_at: only the monotonic
+// seq can order them (red on main, where the unstable created_at sort
+// and the pass-through claim let later rows overtake a backed-off
+// head).
+func TestOutboxPerKeyOrdering(t *testing.T) {
+	freshDB(t)
+	svc := "wallet"
+	pgCfg := setupServiceSchema(t, svc)
+	if err := pgmig.Run(pgCfg.URL(), migrations.FS, svc); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, pgCfg.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	enqueue := func(tx pgx.Tx, key string, n int) (string, error) {
+		id := uuid.NewString()
+		_, body, err := events.New(id, key, events.TopicTradeFill, time.Now().UTC(),
+			map[string]int{"n": n})
+		if err != nil {
+			return "", err
+		}
+		if err := outbox.New(pool).Enqueue(ctx, tx, "it.ordering", key, body); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
+	var keyIDs []string
+	var otherID string
+	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		for i := 0; i < 3; i++ {
+			id, err := enqueue(tx, "BTC/USDT", i)
+			if err != nil {
+				return err
+			}
+			keyIDs = append(keyIDs, id)
+		}
+		otherID, err = enqueue(tx, "ETH/USDT", 99)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	pub := &scriptedPublisher{failID: keyIDs[0]}
+	relay := outbox.NewRelay(pool, pub)
+	relay.RetryBase = 50 * time.Millisecond
+	relay.PollInterval = 50 * time.Millisecond
+	relayCtx, relayCancel := context.WithCancel(ctx)
+	defer relayCancel()
+	go func() { _ = relay.Run(relayCtx) }()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		if err := pool.QueryRow(ctx,
+			`SELECT count(*) FROM outbox WHERE status='published'`).Scan(&n); err == nil && n == 4 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	attempts, success := pub.snapshot()
+	if len(success) != 4 {
+		t.Fatalf("published %d of 4 envelopes; attempts=%v success=%v", len(success), attempts, success)
+	}
+	// The other key was free to publish at any point; the same-key rows
+	// must have succeeded strictly in enqueue order.
+	var keySuccess []string
+	for _, id := range success {
+		if id != otherID {
+			keySuccess = append(keySuccess, id)
+		}
+	}
+	for i, id := range keyIDs {
+		if keySuccess[i] != id {
+			t.Fatalf("same-key publish order = %v, want enqueue order %v", keySuccess, keyIDs)
+		}
+	}
+	// And no later same-key row was even ATTEMPTED before the head's
+	// successful retry: the head appears twice (fail, success) before
+	// any sibling attempt.
+	headOK := -1
+	for i, id := range attempts {
+		if id == keyIDs[0] {
+			headOK = i // last head attempt index wins as we scan
+		}
+	}
+	for _, sib := range keyIDs[1:] {
+		for i, id := range attempts {
+			if id == sib && i < headOK {
+				t.Fatalf("sibling %s attempted at %d, before head success at %d; attempts=%v", sib, i, headOK, attempts)
+			}
+		}
 	}
 }

@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS outbox_key_order_idx;
+ALTER TABLE outbox DROP COLUMN IF EXISTS seq;

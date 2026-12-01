@@ -247,15 +247,19 @@ type decoded struct {
 
 // recordDeduped writes the inbox rows for every command in the batch (the
 // caller commits them together with the domain writes) and returns only
-// the fresh ones.
+// the fresh ones. One multi-row insert for the whole batch (issue #77).
 func recordDeduped(ctx context.Context, tx pgx.Tx, batch []decoded) ([]decoded, error) {
+	pairs := make([]inbox.Pair, len(batch))
+	for i, d := range batch {
+		pairs[i] = inbox.Pair{Key: "cmd:" + d.cmd.Market, ID: d.envID}
+	}
+	freshFlags, err := inbox.EnsureBatch(ctx, tx, pairs)
+	if err != nil {
+		return nil, err
+	}
 	var fresh []decoded
-	for _, d := range batch {
-		ok, err := inbox.Ensure(ctx, tx, "cmd:"+d.cmd.Market, d.envID)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
+	for i, d := range batch {
+		if freshFlags[i] {
 			fresh = append(fresh, d)
 		}
 	}

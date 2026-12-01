@@ -1053,3 +1053,134 @@ func TestDeepReorgBelowOldWindowFilesIncident(t *testing.T) {
 	avail, _ = s.balance(t, "kyle", "BTC")
 	s.mustEqual(t, "kyle BTC after invalidation (no clawback)", avail, "5")
 }
+
+// TestPoisonFillParkedAndSettlementContinues is the audit #86
+// regression: a malformed trade.fill (well-formed JSON, non-decimal
+// amount) must not wedge settlement. Below the attempts cap its
+// failure is still fatal (restart + redelivery); at the cap it is
+// parked as a dead letter with a poison_event Incident, and the
+// well-formed fill behind it in the same topic settles. On main the
+// panic aborts the whole batch transaction and every retry dies the
+// same way.
+func TestPoisonFillParkedAndSettlementContinues(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+
+	oldCap := MaxSettleAttempts
+	MaxSettleAttempts = 2
+	defer func() { MaxSettleAttempts = oldCap }()
+
+	s.produce(events.TopicMemberRegister, "m-carol", events.MemberRegistered{MemberID: "carol"})
+	s.produce(events.TopicMemberRegister, "m-dave", events.MemberRegistered{MemberID: "dave"})
+	s.drain(t)
+	for _, f := range []struct{ m, c, amt string }{
+		{"carol", "USDT", "1000"}, {"dave", "BTC", "1"},
+	} {
+		if err := Credit(ctx, s.pool, f.m, f.c, KindAdjustment,
+			"test faucet", "it-faucet:"+f.m, money.MustParse(f.amt), "", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Freeze(ctx, s.pool, "ob1", "carol", "BTC/USDT", "buy", "USDT", money.MustParse("10.00002")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Freeze(ctx, s.pool, "os1", "dave", "BTC/USDT", "sell", "BTC", money.MustParse("0.0002")); err != nil {
+		t.Fatal(err)
+	}
+
+	poison := events.TradeFill{
+		Market: "BTC/USDT", Seq: 99,
+		BuyOrderID: "ob1", SellOrderID: "os1",
+		BuyMemberID: "carol", SellMemberID: "dave", TakerSide: "buy",
+		Price: "50000.10", Amount: "not-a-decimal", Turnover: "10.00002", BuyTurnover: "10.00002",
+		BuyFee: "0.0000002", SellFee: "0.01",
+	}
+	poisonID := s.produce(events.TopicTradeFill, "BTC/USDT", poison)
+	good := poison
+	good.Seq = 7
+	good.Amount = "0.0002"
+	s.produce(events.TopicTradeFill, "BTC/USDT", good)
+
+	// applyOnce polls one batch from cl and applies it — one
+	// "process lifetime" of the settlement loop.
+	applyOnce := func(cl *kgo.Client) error {
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		for {
+			fetches := cl.PollRecords(pctx, 100)
+			n := 0
+			for _, f := range fetches {
+				for _, tp := range f.Topics {
+					n += len(tp.Partitions[0].Records)
+				}
+			}
+			if n == 0 {
+				if pctx.Err() != nil {
+					t.Fatal("no records delivered to settlement consumer")
+				}
+				continue
+			}
+			return applyLedgerFetches(pctx, s.pool, s.log, cl, fetches)
+		}
+	}
+
+	// Lifetime 1: the poison fails (attempt 1 < cap) — fatal, nothing
+	// commits, the good fill behind it does NOT settle yet.
+	if err := applyOnce(s.consumer); err == nil {
+		t.Fatal("first poison attempt must be fatal below the cap")
+	}
+	var attempts int
+	var parkedAt *time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT attempts, parked_at FROM dead_letters WHERE envelope_id = $1`,
+		poisonID).Scan(&attempts, &parkedAt); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || parkedAt != nil {
+		t.Fatalf("after attempt 1: attempts = %d, parked = %v; want 1, unparked", attempts, parkedAt)
+	}
+	cAvail, _ := s.balance(t, "carol", "BTC")
+	s.mustEqual(t, "carol BTC before park (good fill blocked)", cAvail, "0")
+
+	// Lifetime 2: a fresh consumer in the same group is redelivered
+	// the uncommitted batch; the poison hits the cap, parks, and the
+	// good fill settles.
+	s.consumer.Close()
+	cl2, err := kafka.NewConsumer(s.cfg, "wallet-it", []string{
+		events.TopicTradeFill, events.TopicOrderCompleted, events.TopicMemberRegister,
+	}, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl2.Close()
+	if err := applyOnce(cl2); err != nil {
+		t.Fatalf("second lifetime must park the poison and settle the rest: %v", err)
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT attempts, parked_at FROM dead_letters WHERE envelope_id = $1`,
+		poisonID).Scan(&attempts, &parkedAt); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || parkedAt == nil {
+		t.Fatalf("after attempt 2: attempts = %d, parked = %v; want 2, parked", attempts, parkedAt)
+	}
+	var incidents int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM incidents WHERE kind = 'poison_event' AND coin = 'BTC'`).Scan(&incidents); err != nil {
+		t.Fatal(err)
+	}
+	if incidents != 1 {
+		t.Fatalf("poison_event incidents = %d, want 1", incidents)
+	}
+	cAvail, cFrozen := s.balance(t, "carol", "BTC")
+	s.mustEqual(t, "carol BTC after park", cAvail, "0.0001998")
+	s.mustEqual(t, "carol BTC frozen", cFrozen, "0")
+	dAvail, _ := s.balance(t, "dave", "USDT")
+	s.mustEqual(t, "dave USDT after park", dAvail, "9.99002")
+	folds, err := VerifyFold(ctx, s.pool, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range folds {
+		if !f.OK {
+			t.Errorf("fold broken for %s", f.Coin)
+		}
+	}
+}

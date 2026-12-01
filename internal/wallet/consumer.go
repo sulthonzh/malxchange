@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -16,10 +17,22 @@ import (
 // the sole Ledger writer).
 const ConsumerGroup = "wallet-ledger"
 
-// ConsumeLedgerTopics is the settlement loop: poll → decode → one
-// transaction (inbox dedupe + Journal + Ledger) → commit offsets. Any
-// apply error is fatal by design (same contract as the exchange
-// engine): the process restarts and Redpanda re-delivers.
+// MaxSettleAttempts bounds how many times one envelope may fail
+// settlement (counted across process restarts — attempts persist in
+// dead_letters) before it is parked as a dead letter with a
+// poison_event Incident and settlement continues past it (audit #86).
+// Below the cap a failure is still fatal: restart + idempotent
+// redelivery is the recovery for transient faults, and the crash loop
+// is the alarm. A package var so tests can lower it.
+var MaxSettleAttempts = 5
+
+// ConsumeLedgerTopics is the settlement loop: poll → decode → settle
+// each envelope in its own transaction (inbox dedupe + Journal +
+// Ledger) → commit offsets. A settle failure below the attempts cap
+// is fatal by design (same contract as the exchange engine): the
+// process restarts and Redpanda re-delivers. At the cap the envelope
+// is parked instead (audit #86) — one poison event must not wedge
+// every market's settlement forever.
 func ConsumeLedgerTopics(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl *kgo.Client) error {
 	for {
 		fetches := cl.PollRecords(ctx, 500)
@@ -38,7 +51,15 @@ type pgxBeginTx interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
-func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl *kgo.Client, fetches kgo.Fetches) error {
+func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl *kgo.Client, fetches kgo.Fetches) (err error) {
+	// A panic anywhere in the batch becomes an error return, so the
+	// fatal-cause log in run.go sees it (audit #86: panics used to
+	// kill the process with no trace of the cause).
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("wallet ledger batch panic: %v", r)
+		}
+	}()
 	var envs []events.Envelope
 	var recs []*kgo.Record
 	for rec := range fetches.RecordsAll() {
@@ -55,20 +76,97 @@ func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl
 		return nil
 	}
 
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		for _, env := range envs {
-			if err := SettleEnvelope(ctx, tx, env); err != nil {
-				return fmt.Errorf("settle %s %s: %w", env.Type, env.ID, err)
+	for _, env := range envs {
+		if err := settleOne(ctx, db, env); err != nil {
+			parked, rerr := recordSettleFailure(ctx, db, env, err)
+			if rerr != nil {
+				return fmt.Errorf("wallet: recording settle failure for %s %s: %w (original: %v)",
+					env.Type, env.ID, rerr, err)
 			}
+			if parked {
+				log.Error("wallet: poison envelope parked as dead letter",
+					"topic", env.Type, "id", env.ID, "attempts", MaxSettleAttempts, "err", err)
+				continue
+			}
+			return fmt.Errorf("settle %s %s: %w (fatal — restarting, redelivery is idempotent)", env.Type, env.ID, err)
 		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("wallet ledger batch: %w (fatal — restarting, redelivery is idempotent)", err)
 	}
 
 	cl.MarkCommitRecords(recs...)
 	return cl.CommitMarkedOffsets(ctx)
+}
+
+// settleOne settles a single envelope in its own transaction. A panic
+// from an applier (e.g. a MustParse on producer-controlled data) is
+// recovered into an error so it flows through the attempts/park path
+// — logged with its cause — instead of dying silently.
+func settleOne(ctx context.Context, db pgxBeginTx, env events.Envelope) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic settling %s %s: %v", env.Type, env.ID, r)
+		}
+	}()
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		return SettleEnvelope(ctx, tx, env)
+	})
+}
+
+// recordSettleFailure persists one failed settle attempt in its own
+// transaction (the settle transaction itself rolled back). At the
+// attempts cap it parks the envelope and files the poison_event
+// Incident exactly once; it reports whether the envelope is parked.
+func recordSettleFailure(ctx context.Context, db pgxBeginTx, env events.Envelope, cause error) (bool, error) {
+	parked := false
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		var attempts int
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO dead_letters (envelope_id, topic, key, payload, attempts, last_error)
+			VALUES ($1, $2, $3, $4, 1, $5)
+			ON CONFLICT (envelope_id) DO UPDATE
+			SET attempts = dead_letters.attempts + 1, last_error = EXCLUDED.last_error, updated_at = now()
+			RETURNING attempts`,
+			env.ID, env.Type, env.Key, []byte(env.Data), truncErr(cause)).Scan(&attempts); err != nil {
+			return err
+		}
+		if attempts < MaxSettleAttempts {
+			return nil
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE dead_letters SET parked_at = now(), updated_at = now()
+			WHERE envelope_id = $1 AND parked_at IS NULL`, env.ID)
+		if err != nil {
+			return err
+		}
+		parked = true
+		if tag.RowsAffected() == 0 {
+			return nil // already parked (and incidented) by an earlier pass
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO incidents (id, coin, kind, detail)
+			VALUES ($1, $2, 'poison_event', $3)`,
+			uuid.NewString(), poisonCoin(env),
+			fmt.Sprintf("envelope %s (%s) failed settlement %d times and was parked as a dead letter — last error: %s; payload is in dead_letters for adjudication",
+				env.ID, env.Type, attempts, truncErr(cause)))
+		return err
+	})
+	return parked, err
+}
+
+// poisonCoin attributes a poison envelope to a Coin for the Incident
+// where one is derivable (a fill's market base); "" when it is not.
+func poisonCoin(env events.Envelope) string {
+	if env.Type != events.TopicTradeFill {
+		return ""
+	}
+	var f events.TradeFill
+	if err := json.Unmarshal(env.Data, &f); err != nil {
+		return ""
+	}
+	base, _, err := marketCoins(f.Market)
+	if err != nil {
+		return ""
+	}
+	return base
 }
 
 // jsonUnmarshal is json.Unmarshal (kept for symmetry with the exchange

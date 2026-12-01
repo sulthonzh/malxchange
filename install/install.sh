@@ -2,7 +2,12 @@
 # malxchange single-host installer (spec #20, ADR-0007).
 #
 #   install/install.sh --domain exchange.example.com [--admin-domain ...]
-#                      [--repo-root /path/to/checkout] [--without-chains]
+#                      [--repo-root /path/to/checkout] [--with-chains]
+#
+# Chain nodes (btcd/ltcd) are OFF by default (issue #89): they sync
+# simnet unless MAL_CHAIN_NET=mainnet, and a mainnet sync wants 100GB+
+# of disk — far beyond the recommended 40 GB host. --with-chains opts
+# in; --without-chains is accepted for compatibility and is the default.
 #
 # Idempotent: re-running preserves every existing secret in deploy/.env
 # and converges the stack (`docker compose up -d --wait`). The first-run
@@ -15,7 +20,7 @@ set -euo pipefail
 DOMAIN=""
 ADMIN_DOMAIN=""
 REPO_ROOT=""
-WITH_CHAINS=1
+WITH_CHAINS=0
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARNING:\033[0m %s\n' "$*" >&2; }
@@ -26,6 +31,7 @@ while [ $# -gt 0 ]; do
         --domain)       DOMAIN="${2:?}"; shift 2 ;;
         --admin-domain) ADMIN_DOMAIN="${2:?}"; shift 2 ;;
         --repo-root)    REPO_ROOT="${2:?}"; shift 2 ;;
+        --with-chains)    WITH_CHAINS=1; shift ;;
         --without-chains) WITH_CHAINS=0; shift ;;
         -h|--help)      sed -n '2,12p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
@@ -55,7 +61,11 @@ docker_major() { docker version --format '{{.Server.Version}}' | cut -d. -f1; }
 free_gb() { df -k "$1" 2>/dev/null | tail -1 | awk '{print int($4/1048576)}' || true; }
 DATA_ROOT="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"
 AVAIL="$(free_gb "${DATA_ROOT}")"; [ -n "${AVAIL:-}" ] || AVAIL="$(free_gb /)"
-[ "${AVAIL:-999}" -ge 20 ] || die "only ${AVAIL}GB free under ${DATA_ROOT} — chains alone want 100GB+; pass --without-chains if intentional"
+if [ "${WITH_CHAINS}" = 1 ]; then
+    [ "${AVAIL:-999}" -ge 120 ] || die "only ${AVAIL}GB free under ${DATA_ROOT} — chain nodes with --txindex want 100GB+ (mainnet) on top of the stack; free space, drop --with-chains, or keep chains on simnet data volumes you can prune"
+else
+    [ "${AVAIL:-999}" -ge 20 ] || die "only ${AVAIL}GB free under ${DATA_ROOT} — the stack alone wants ~20GB"
+fi
 
 port_free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 if ! ${COMPOSE} ps -q caddy >/dev/null 2>&1 || [ -z "$(${COMPOSE} ps -q caddy)" ]; then
@@ -73,6 +83,7 @@ env_add() { # key, value — never overwrites an existing line (idempotency)
     printf '%s=%s\n' "$1" "$2" >>"${ENV_FILE}"
 }
 env_add MAL_DOMAIN                  "${DOMAIN}"
+env_add MAL_ACME_EMAIL              "admin@${DOMAIN}"
 env_add MAL_ADMIN_DOMAIN            "${ADMIN_DOMAIN}"
 # The first super-admin's login (one-time password generated at the
 # bootstrap phase below; the password itself never lives in .env).
@@ -191,9 +202,13 @@ cat <<SUMMARY
   environment       ${ENV_FILE}
   backups           ${DEPLOY_DIR}/backups (nightly 03:00 UTC, keep 14)
 
+$(if [ "${WITH_CHAINS}" = 1 ]; then echo "  chain nodes     ENABLED (simnet by default; set MAL_CHAIN_NET=mainnet + MAL_WALLET_NET=mainnet in ${ENV_FILE} for mainnet)"; else echo "  chain nodes     disabled — re-run with --with-chains to enable btcd/ltcd (simnet by default; mainnet wants 100GB+ disk)"; fi)
+
   Next steps:
     1. Point DNS A records for ${DOMAIN} and ${ADMIN_DOMAIN} at this host
-       (Caddy issues certificates on first request).
+       and keep ports 80/443 reachable — Caddy obtains real ACME
+       certificates for both domains automatically on first request
+       (account: MAL_ACME_EMAIL in ${ENV_FILE}).
     2. Sign in to the admin surface with the first Employee's one-time
        password (in ${CRED_FILE}) — you will be forced to set a new
        password and enroll two-factor authentication.

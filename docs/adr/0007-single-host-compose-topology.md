@@ -8,7 +8,7 @@ The install target is one host (map destination), and the legacy deploy was a 19
 - **Nginx+certbot / Traefik at the edge**: rejected — Caddy gives auto-HTTPS and WebSocket proxying from one small Caddyfile.
 - **Static SPA builds for the Nuxt apps**: rejected — ADR-0003 assumed SSR; both apps run as SSR Node containers.
 - **Separate migrate job**: rejected — services run embedded golang-migrate at boot; single replica per service on one host means no migration race.
-- **Chain nodes out of the install**: rejected — deposit watching must not depend on third-party RPC rate limits; btcd + ltcd ship in the same compose behind a `--with-chains` profile, default-on, with external RPC as pure config fallback.
+- **Chain nodes out of the install**: rejected — deposit watching must not depend on third-party RPC rate limits; btcd + ltcd ship in the same compose behind the `chains` compose profile (enabled with `--profile chains`, or the installer's `--with-chains` flag), with external RPC as pure config fallback. Amended by issue #89: the profile is off by default and the nodes sync simnet unless `MAL_CHAIN_NET=mainnet` — a default-on mainnet sync outgrew the 40 GB install target.
 
 ## Consequences
 

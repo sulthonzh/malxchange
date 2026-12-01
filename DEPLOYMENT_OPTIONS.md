@@ -27,7 +27,7 @@ Everything runs on a single Hetzner VPS (CX22: 2 vCPU, 4GB RAM, 40GB disk).
 │                             └────────┘  │
 │  ┌──────────┐  ┌──────────┐             │
 │  │  ltcd    │  │  btcd    │             │
-│  │ (mainnet)│  │ (mainnet)│             │
+│  │ (simnet) │  │ (simnet) │             │
 │  └──────────┘  └──────────┘             │
 └─────────────────────────────────────────┘
 ```
@@ -71,6 +71,25 @@ docker compose -f docker-compose.yaml up -d        # add --profile chains for in
 
 Current production setup: frontend on Vercel, data on Aiven, backend on VPS.
 
+### Backend wiring (managed Postgres / Kafka)
+
+The five Go services take every data-plane endpoint from the
+environment — nothing is hardcoded to the in-compose service names
+(issue #113). Against managed providers, `deploy/.env` carries:
+
+```bash
+MAL_PG_HOST=<managed-pg-host>        # port via MAL_PG_PORT
+MAL_PG_SSLMODE=require               # or verify-full with a CA bundle
+MAL_PG_MAX_CONNS=8                   # per service; mind the plan's cap
+MAL_KAFKA_SEEDS=<broker1>:<port>,<broker2>:<port>
+MAL_KAFKA_TLS=true                   # managed Kafka is TLS + SASL
+# MAL_KAFKA_TLS_SKIP_VERIFY=true     # only for private-CA brokers
+```
+
+The same variables work on the single-host stack (their defaults are
+the in-compose endpoints), so Option A and Option B differ only in
+`.env` values and which compose services you start.
+
 ### Architecture
 
 ```
@@ -97,7 +116,7 @@ Current production setup: frontend on Vercel, data on Aiven, backend on VPS.
 │                └──────────────────────┘ │
 │  ┌──────────┐  ┌──────────┐             │
 │  │  ltcd    │  │  btcd    │             │
-│  │ (mainnet)│  │ (mainnet)│             │
+│  │ (simnet) │  │ (simnet) │             │
 │  └──────────┘  └──────────┘             │
 └─────────────────────────────────────────┘
 ```

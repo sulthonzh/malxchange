@@ -648,3 +648,169 @@ func TestWithdrawalLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// TestSignedRecoveryFailurePreservesTxid is the audit #83 regression:
+// a signed withdrawal whose crash-recovery re-broadcast fails must
+// reach failed FROM signed with its recorded txid intact. The old
+// path forced a signed→broadcast mark with an empty txid (wiping the
+// record) and then no-opped the fail, stranding the row in broadcast.
+// The empty Senders make signing fail deterministically (no EVM
+// client configured), which is exactly the recovery failure mode.
+func TestSignedRecoveryFailurePreservesTxid(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	s.produce(events.TopicMemberRegister, "m-gina", events.MemberRegistered{MemberID: "gina"})
+	s.drain(t)
+	if err := Credit(ctx, s.pool, "gina", "ETH", KindAdjustment,
+		"test faucet", "it-faucet:gina", money.MustParse("10"), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	coin, err := GetCoin(ctx, s.pool, "ETH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := RequestWithdrawal(ctx, s.pool, coin, "gina", "0xdEaD", money.MustParse("2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AuditWithdrawal(ctx, s.pool, w.ID, true, "fin@x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkWithdrawalSigned(ctx, s.pool, w.ID, "0xrecorded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := execWithdrawals(ctx, s.pool, &Senders{}, s.log); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadWithdrawal(ctx, s.pool, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WFailed {
+		t.Fatalf("state = %s, want failed (resolvable)", got.State)
+	}
+	if got.TxID != "0xrecorded" {
+		t.Fatalf("txid = %q, want the recorded txid preserved", got.TxID)
+	}
+	if got.Error == "" {
+		t.Fatal("failed withdrawal carries no error detail")
+	}
+}
+
+// TestEvictedBroadcastWithdrawalRetryAndRefund is the audit #84
+// regression: once confirmTx's eviction path fails a broadcast
+// withdrawal (MarkWithdrawalFailedFrom), the ordinary Employee
+// resolutions — retry and refund — must be reachable.
+func TestEvictedBroadcastWithdrawalRetryAndRefund(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	s.produce(events.TopicMemberRegister, "m-hank", events.MemberRegistered{MemberID: "hank"})
+	s.drain(t)
+	if err := Credit(ctx, s.pool, "hank", "ETH", KindAdjustment,
+		"test faucet", "it-faucet:hank", money.MustParse("10"), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	coin, err := GetCoin(ctx, s.pool, "ETH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	broadcast := func() Withdrawal {
+		w, err := RequestWithdrawal(ctx, s.pool, coin, "hank", "0xdEaD", money.MustParse("2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := AuditWithdrawal(ctx, s.pool, w.ID, true, "fin@x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := MarkWithdrawalSigned(ctx, s.pool, w.ID, "0xevict"); err != nil {
+			t.Fatal(err)
+		}
+		if err := MarkWithdrawalBroadcast(ctx, s.pool, w.ID, "0xevict"); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	evict := func(w Withdrawal) {
+		if err := MarkWithdrawalFailedFrom(ctx, s.pool, w.ID, WBroadcast,
+			"broadcast tx 0xevict evicted by reorg after broadcast"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Retry path.
+	w1 := broadcast()
+	evict(w1)
+	if err := RetryWithdrawal(ctx, s.pool, w1.ID); err != nil {
+		t.Fatalf("retry after eviction: %v", err)
+	}
+	got, err := LoadWithdrawal(ctx, s.pool, w1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WApproved {
+		t.Fatalf("after retry state = %s, want approved", got.State)
+	}
+	// Refund path.
+	w2 := broadcast()
+	evict(w2)
+	if err := RefundWithdrawal(ctx, s.pool, w2.ID, "fin@x"); err != nil {
+		t.Fatalf("refund after eviction: %v", err)
+	}
+	got, err = LoadWithdrawal(ctx, s.pool, w2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WRefunded {
+		t.Fatalf("after refund state = %s, want refunded", got.State)
+	}
+	avail, _ := s.balance(t, "hank", "ETH")
+	s.mustEqual(t, "hank ETH (w1 out, w2 refunded)", avail, "8")
+}
+
+// TestReconcileCountsPendingWithdrawal is the audit #111 regression:
+// a withdrawal that is merely approved (debited in the Ledger, funds
+// still in the hot wallet) must reconcile OK via the explicit pending
+// component, not read as a shortfall. Expectations are measured from
+// the baseline pass so the shared test DB's other rows cannot skew
+// them.
+func TestReconcileCountsPendingWithdrawal(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	s.produce(events.TopicMemberRegister, "m-ivan", events.MemberRegistered{MemberID: "ivan"})
+	s.drain(t)
+	if err := Credit(ctx, s.pool, "ivan", "ETH", KindAdjustment,
+		"test faucet", "it-faucet:ivan", money.MustParse("10"), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	coin, err := GetCoin(ctx, s.pool, "ETH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHot, oldAddr := HotBalanceQuery, AddressBalanceQuery
+	defer func() { HotBalanceQuery, AddressBalanceQuery = oldHot, oldAddr }()
+	AddressBalanceQuery = func(context.Context, Coin, string) (string, bool) { return "0", true }
+	chainVal := "0"
+	HotBalanceQuery = func(context.Context, Coin) (string, bool) { return chainVal, true }
+
+	base, err := ReconcileCoin(ctx, s.pool, coin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainVal = base.ExpectedHot // hot wallet holds exactly the baseline
+
+	w, err := RequestWithdrawal(ctx, s.pool, coin, "ivan", "0xdEaD", money.MustParse("2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AuditWithdrawal(ctx, s.pool, w.ID, true, "fin@x"); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := ReconcileCoin(ctx, s.pool, coin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mustEqual(t, "pending component", rc.Pending, "2")
+	if !rc.OK {
+		t.Fatalf("approved withdrawal must reconcile OK, delta = %s (expected %s, chain %s)",
+			rc.Delta, rc.ExpectedHot, rc.ChainHot)
+	}
+}

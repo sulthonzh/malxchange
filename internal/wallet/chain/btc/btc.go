@@ -390,3 +390,26 @@ func (r *RPC) Depth(ctx context.Context, txid string) (int64, error) {
 func (r *RPC) Decimals(ctx context.Context, contract string) (int32, error) {
 	return 8, nil
 }
+
+// HotBalance returns the node's own view of one address's unspent
+// balance, scanned from the node's UTXO set (scantxoutset). It is the
+// independent chain-side source for reconciliation (audit #82): the
+// previous source summed the wallet's own utxos index, so
+// reconciliation audited the index against itself and could never see
+// index corruption.
+func (r *RPC) HotBalance(ctx context.Context, addr string) (decimal.Decimal, error) {
+	var out struct {
+		Success     bool            `json:"success"`
+		TotalAmount decimal.Decimal `json:"total_amount"`
+	}
+	err := r.call(ctx, "scantxoutset", []any{"start", []any{
+		map[string]string{"desc": "addr(" + addr + ")"},
+	}}, &out)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	if !out.Success {
+		return decimal.Zero, errors.New("scantxoutset: scan did not succeed")
+	}
+	return out.TotalAmount, nil
+}

@@ -285,3 +285,33 @@ func TestDepthMempoolVsEvictedVsError(t *testing.T) {
 		t.Error("RPC failure must surface as an error, not an eviction")
 	}
 }
+
+// TestHotBalanceFromNodeUTXOSet pins the audit #82 reconciliation
+// source: the hot balance is the node's own UTXO-set scan result,
+// not a sum over the wallet's (audited) spend index.
+func TestHotBalanceFromNodeUTXOSet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method != "scantxoutset" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"result":{"success":true,"total_amount":1.25},"error":null}`)
+	}))
+	defer srv.Close()
+	rpc, err := NewRPC(famBTC, srv.URL, "u", "p", false, netSim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bal, err := rpc.HotBalance(context.Background(), "sb1qexample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bal.Equal(decimal.NewFromInt(125).Div(decimal.NewFromInt(100))) {
+		t.Fatalf("hot balance = %s, want 1.25", bal)
+	}
+}

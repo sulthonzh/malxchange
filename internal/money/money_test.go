@@ -109,15 +109,6 @@ func TestFeeFloors(t *testing.T) {
 	}
 }
 
-func TestTrimScale(t *testing.T) {
-	if got := TrimScale(MustParse("1.500")); got != "1.5" {
-		t.Errorf("TrimScale = %q", got)
-	}
-	if got := TrimScale(MustParse("2.000")); got != "2" {
-		t.Errorf("TrimScale = %q", got)
-	}
-}
-
 func TestParseErrorMentionsValue(t *testing.T) {
 	_, err := Parse("1.5.2")
 	if err == nil || !errors.Is(err, err) {

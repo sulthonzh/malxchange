@@ -191,6 +191,13 @@ build-images:
 installer-check:
 	bash -n install/install.sh && echo "installer syntax OK"
 
+# Restore rehearsal (issue #91): restore the newest dump in
+# deploy/backups (or $$MAL_BACKUP_DIR) into a throwaway Postgres and
+# assert the Ledger fold check passes. Needs Docker and, for encrypted
+# dumps, MAL_BACKUP_AGE_IDENTITY or MAL_BACKUP_ENCRYPT_PASSPHRASE.
+restore-check:
+	./deploy/pg-backup/restore-check.sh
+
 # Retro (#23 session): agents commit in their own worktrees; the main
 # checkout hosts the shared spec-* integration branches. The pre-commit
 # hook blocks stray commits there (MAL_ALLOW_MAIN_COMMIT=1 overrides;

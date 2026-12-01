@@ -25,9 +25,27 @@ type CoinWatcher struct {
 	Ch   chain.Watcher
 	Log  *slog.Logger
 
+	// VerifyDepth is how far below the pre-reorg cursor deposits are
+	// re-verified (and the UTXO index repaired) when the tip regresses
+	// (audit #110). Zero selects the default of max(10×Confirmations,
+	// 100) blocks; the previous fixed 2×Confirmations let a deeper
+	// reorg evict a credited deposit without ever re-checking it.
+	VerifyDepth int64
+
 	watch  *keys.Watch // Coin's xpub (address decoding / hot address)
 	hot    string      // hot address for UTXO indexing ("" on evm/tron)
 	uptime bool        // first successful Height seen
+}
+
+// verifyDepth resolves the effective re-verification window.
+func (cw *CoinWatcher) verifyDepth() int64 {
+	if cw.VerifyDepth > 0 {
+		return cw.VerifyDepth
+	}
+	if d := int64(10 * cw.Coin.Confirmations); d > 100 {
+		return d
+	}
+	return 100
 }
 
 // NewCoinWatcher arms a watcher; xpub may be empty (coin not yet
@@ -82,15 +100,19 @@ func (cw *CoinWatcher) Tick(ctx context.Context) error {
 	}
 
 	if tip < cur {
-		// Height regression: a reorg replaced our tip. Rewind deep
-		// enough to re-verify everything inside the confirmation window
-		// and re-scan forward (pruned nodes cannot re-serve older
+		// Height regression: a reorg replaced our tip. Rewind across
+		// the whole verification window (audit #110) to re-verify
+		// everything a reorg of that depth could have evicted and
+		// re-scan forward (pruned nodes cannot re-serve older
 		// history — the cursor is ours, ADR-0008).
-		rewind := tip - int64(2*c.Confirmations) + 1
+		rewind := tip - cw.verifyDepth() + 1
 		if rewind < 0 {
 			rewind = 0
 		}
 		cw.Log.Warn("reorg detected: rescanning", "coin", c.Name, "cursor", cur, "tip", tip, "rewind_to", rewind)
+		if err := cw.repairUtxoIndex(ctx, rewind); err != nil {
+			return err
+		}
 		if err := cw.verifyWindow(ctx, rewind, cur); err != nil {
 			return err
 		}
@@ -149,7 +171,7 @@ func (cw *CoinWatcher) Tick(ctx context.Context) error {
 			}
 		}
 		for _, s := range spends {
-			if err := spendUtxo(ctx, cw.DB, c.Name, s); err != nil {
+			if err := spendUtxo(ctx, cw.DB, c.Name, s, h); err != nil {
 				return err
 			}
 		}
@@ -292,12 +314,35 @@ func recordUtxo(ctx context.Context, db DB, coin string, d chain.Deposit) error 
 	return err
 }
 
-func spendUtxo(ctx context.Context, db DB, coin string, s chain.Spend) error {
+func spendUtxo(ctx context.Context, db DB, coin string, s chain.Spend, height int64) error {
 	_, err := db.Exec(ctx, `
-		UPDATE utxos SET spent = TRUE, spent_by = $3
+		UPDATE utxos SET spent = TRUE, spent_by = $3, spent_height = $5
 		WHERE coin = $1 AND txid = $2 AND vout = $4 AND NOT spent`,
-		coin, s.TxID, s.SpentBy, s.Vout)
+		coin, s.TxID, s.SpentBy, s.Vout, height)
 	return err
+}
+
+// repairUtxoIndex re-derives the spend index for a rewound segment
+// (audit #82): outputs CREATED inside the evicted segment are ghosts
+// of a chain that no longer exists — delete them (the re-scan
+// re-records any whose transaction survives in the replacement
+// segment); outputs SPENT inside the segment go back to unspent,
+// restoring the pre-spend state, and the re-scan re-marks any spend
+// the replacement segment really contains. Rows spent before
+// spent_height was tracked (NULL) are never un-marked.
+func (cw *CoinWatcher) repairUtxoIndex(ctx context.Context, rewind int64) error {
+	if _, err := cw.DB.Exec(ctx, `
+		DELETE FROM utxos WHERE coin = $1 AND height > $2`,
+		cw.Coin.Name, rewind); err != nil {
+		return fmt.Errorf("utxo repair (drop ghosts): %w", err)
+	}
+	if _, err := cw.DB.Exec(ctx, `
+		UPDATE utxos SET spent = FALSE, spent_by = NULL, spent_height = NULL
+		WHERE coin = $1 AND spent AND spent_height > $2`,
+		cw.Coin.Name, rewind); err != nil {
+		return fmt.Errorf("utxo repair (un-spend): %w", err)
+	}
+	return nil
 }
 
 // UtxoRow is one spendable output.

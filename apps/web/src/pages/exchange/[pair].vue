@@ -247,7 +247,6 @@
 <script setup lang="ts">
 import {
   KLINE_INTERVALS,
-  marketName,
   orderErrorMessage,
   marketRouteSlug,
   marketFromRouteSlug,

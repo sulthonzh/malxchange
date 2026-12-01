@@ -438,6 +438,58 @@ func TestRecoveryMatchesIdentically(t *testing.T) {
 	}
 }
 
+// TestDuplicateOrderIDRejectedNotCrashLoop is the audit #107
+// regression: api retries a placement under a FRESH envelope with the
+// SAME order id after the original already filled. On main the fold
+// placed it a second time — insertOrder's ON CONFLICT DO NOTHING hid
+// the persisted row, setOrderStatus then errored "order not open",
+// and the batch rolled back into a permanent crash loop (offsets
+// never commit). Now the pre-fold guard answers an explicit rejection
+// and the consumer survives.
+func TestDuplicateOrderIDRejectedNotCrashLoop(t *testing.T) {
+	s := newStack(t)
+	s.newConsumer("dup-1")
+	s.produce(
+		placeCmd("m1", "alice", "sell", "limit", "50000.10", "0.0005"),
+		placeCmd("t1", "bob", "buy", "limit", "50000.10", "0.0002"),
+	)
+	s.drain(t) // t1 fills completely and reaches its terminal state
+
+	// The retry: same order id, fresh envelope (produce mints a new
+	// envelope id per call), so the inbox cannot dedupe it — only the
+	// duplicate guard stands between it and a second fold.
+	s.produce(placeCmd("t1", "bob", "buy", "limit", "50000.10", "0.0002"))
+	s.drain(t) // must not fatal
+
+	var payload string
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT payload FROM outbox WHERE topic=$1 ORDER BY created_at DESC LIMIT 1`,
+		events.TopicCancelRejected).Scan(&payload); err != nil {
+		t.Fatalf("no rejection event for the duplicate placement: %v", err)
+	}
+	if !strings.Contains(payload, "duplicate order id") {
+		t.Errorf("rejection payload lacks the duplicate reason:\n%s", payload)
+	}
+
+	// The original order and its single fill are untouched.
+	var status, filled string
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT status, filled_amount::text FROM orders WHERE id='t1'`).Scan(&status, &filled); err != nil {
+		t.Fatal(err)
+	}
+	if status != "filled" || filled != "0.0002" {
+		t.Errorf("t1 = %s %s, want filled 0.0002 (unchanged)", status, filled)
+	}
+	var fills int
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM fills WHERE market='BTC/USDT'`).Scan(&fills); err != nil {
+		t.Fatal(err)
+	}
+	if fills != 1 {
+		t.Errorf("fills = %d, want 1 (the duplicate must not trade again)", fills)
+	}
+}
+
 func TestUnknownCancelRejected(t *testing.T) {
 	s := newStack(t)
 	s.newConsumer("cancel-1")

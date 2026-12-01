@@ -15,6 +15,36 @@ func place(id, member string, side Side, kind Kind, price, amount string) Comman
 	return Command{Place: &PlaceIn{ID: id, Member: member, Side: side, Kind: kind, Price: price, Amount: amount}}
 }
 
+// TestSelfTradeCrosses pins the self-trade policy (ADR-0014, audit
+// issue #106): a Member's taker Order matches their OWN resting Order
+// — the engine never checks the counterparty — and the Fill carries
+// the same Member on both sides for settlement and the WS hub to fan
+// out per side.
+func TestSelfTradeCrosses(t *testing.T) {
+	b := NewBook(btcSpec)
+	evs := b.Batch([]Command{
+		place("m1", "alice", Sell, Limit, "50000.00", "0.0005"),
+		place("t1", "alice", Buy, Limit, "50000.00", "0.0005"),
+	})
+	var fills []Fill
+	for _, ev := range evs {
+		fills = append(fills, ev.Fills...)
+	}
+	if len(fills) != 1 {
+		t.Fatalf("fills = %d, want 1 self-cross: %+v", len(fills), fills)
+	}
+	f := fills[0]
+	if f.BuyOrderID != "t1" || f.SellOrderID != "m1" {
+		t.Errorf("fill orders = %s/%s, want t1/m1", f.BuyOrderID, f.SellOrderID)
+	}
+	if f.BuyMemberID != "alice" || f.SellMemberID != "alice" {
+		t.Errorf("fill members = %s/%s, want alice/alice", f.BuyMemberID, f.SellMemberID)
+	}
+	if st := b.State(); len(st.OpenLimit) != 0 {
+		t.Errorf("both self orders should be complete, open: %+v", st.OpenLimit)
+	}
+}
+
 func TestGoldenCrossAndPartialFills(t *testing.T) {
 	b := NewBook(btcSpec)
 	evs := b.Batch([]Command{

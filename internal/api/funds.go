@@ -91,29 +91,40 @@ func newWalletClient(cfg FundsConfig, log *slog.Logger) *walletClient {
 // call performs one JSON call; non-2xx answers come back as
 // *walletUpstreamError, transport failures as errWalletDown.
 func (c *walletClient) call(ctx context.Context, method, path string, in, out any) error {
+	_, err := c.callPaged(ctx, method, path, in, out)
+	return err
+}
+
+// callPaged is call plus the response headers — the Journal page's
+// next-page cursor rides one (audit issue #102).
+func (c *walletClient) callPaged(ctx context.Context, method, path string, in, out any) (http.Header, error) {
 	var body io.Reader
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
-		return errWalletDown
+		return nil, errWalletDown
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return errWalletDown
+		return nil, errWalletDown
 	}
 	defer resp.Body.Close()
+	// The 1 MB cap is the proxy's memory bound (audit issue #102):
+	// every wallet answer must fit it, so paged surfaces size their
+	// pages to stay far below — the Journal page is 200 lines, tens of
+	// KB at the widest decimal rendering.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return errWalletDown
+		return nil, errWalletDown
 	}
 	if resp.StatusCode >= 400 {
 		msg := strings.TrimSpace(string(raw))
@@ -123,12 +134,15 @@ func (c *walletClient) call(ctx context.Context, method, path string, in, out an
 		if json.Unmarshal(raw, &env) == nil && env.Error != "" {
 			msg = env.Error
 		}
-		return &walletUpstreamError{Status: resp.StatusCode, Message: msg}
+		return nil, &walletUpstreamError{Status: resp.StatusCode, Message: msg}
 	}
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
-	return json.Unmarshal(raw, out)
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, err
+	}
+	return resp.Header, nil
 }
 
 // walletAccount is one Ledger account row (wire keys as the wallet
@@ -211,14 +225,46 @@ func (c *walletClient) deposits(ctx context.Context, member string) ([]walletDep
 	return out, err
 }
 
-func (c *walletClient) journal(ctx context.Context, member, coin string) ([]walletJournalLine, error) {
-	path := "/journal/" + url.PathEscape(member)
-	if coin != "" {
-		path += "?coin=" + url.QueryEscape(coin)
+// recordsPageSize is the Journal page the records endpoint serves —
+// the same size the wallet defaults to (audit issue #102). At the
+// widest decimal rendering a page is tens of KB, far below the wallet
+// client's 1 MB read cap that used to truncate the unbounded answer.
+const recordsPageSize = 200
+
+// journalFilter carries the records endpoint's query surface to the
+// wallet: Coin, explicit created-at range, and the keyset cursor.
+type journalFilter struct {
+	Coin, From, To, Cursor string
+}
+
+// journalNextCursorHeader mirrors the wallet RPC's
+// JournalNextCursorHeader (the wire name is the contract).
+const journalNextCursorHeader = "X-Next-Cursor"
+
+// journal fetches ONE page of a member's Journal plus the cursor of
+// the next page ("" when the page is the last).
+func (c *walletClient) journal(ctx context.Context, member string, f journalFilter) ([]walletJournalLine, string, error) {
+	params := url.Values{}
+	params.Set("limit", fmt.Sprint(recordsPageSize))
+	if f.Coin != "" {
+		params.Set("coin", f.Coin)
 	}
+	if f.From != "" {
+		params.Set("from", f.From)
+	}
+	if f.To != "" {
+		params.Set("to", f.To)
+	}
+	if f.Cursor != "" {
+		params.Set("cursor", f.Cursor)
+	}
+	path := "/journal/" + url.PathEscape(member) + "?" + params.Encode()
 	var out []walletJournalLine
-	err := c.call(ctx, http.MethodGet, path, nil, &out)
-	return out, err
+	header, err := c.callPaged(ctx, http.MethodGet, path, nil, &out)
+	if err != nil {
+		return nil, "", err
+	}
+	return out, header.Get(journalNextCursorHeader), nil
 }
 
 func (c *walletClient) coin(ctx context.Context, name string) (walletCoin, error) {
@@ -356,10 +402,18 @@ type journalEntry struct {
 const pgTimestampLayout = "2006-01-02 15:04:05.999999999-07"
 
 // handleRecords answers the member's Journal (GLOSSARY: Journal, not
-// statement) — every Ledger movement with its reason, optional Coin
-// filter.
+// statement) — every Ledger movement with its reason, one keyset page
+// at a time (audit issue #102): optional Coin filter and created-at
+// range, the next page's cursor in X-Next-Cursor when more lines
+// match, followed via ?cursor=.
 func (f *fundsAPI) handleRecords(w http.ResponseWriter, r *http.Request, s auth.Session) {
-	lines, err := f.wallet.journal(r.Context(), s.MemberID, r.URL.Query().Get("coin"))
+	q := r.URL.Query()
+	lines, next, err := f.wallet.journal(r.Context(), s.MemberID, journalFilter{
+		Coin:   q.Get("coin"),
+		From:   q.Get("from"),
+		To:     q.Get("to"),
+		Cursor: q.Get("cursor"),
+	})
 	if err != nil {
 		writeWalletErr(w, f.log, err)
 		return
@@ -376,6 +430,9 @@ func (f *fundsAPI) handleRecords(w http.ResponseWriter, r *http.Request, s auth.
 			AvailDelta: l.AvailDelta, FrozenDelta: l.FrozenDelta,
 			Reason: l.Reason, Ref: l.Ref, At: formatTime(at),
 		})
+	}
+	if next != "" {
+		w.Header().Set(journalNextCursorHeader, next)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

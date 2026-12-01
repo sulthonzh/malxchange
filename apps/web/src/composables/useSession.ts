@@ -27,6 +27,10 @@ export function useSession() {
     maxAge: 60 * 60 * 24 * 7,
     sameSite: 'lax',
     path: '/',
+    // The token is a bearer credential: HTTPS only (audit issue #115).
+    // Browsers treat localhost as a trustworthy origin, so the local
+    // dev stack over http://localhost keeps working with Secure set.
+    secure: true,
   })
   const member = useState<MemberSummary | null>('session:member', () => null)
 
@@ -48,5 +52,48 @@ export function useSession() {
     member.value = null
   }
 
-  return { token, member, loggedIn, setSession, clearSession }
+  // restoreMember rehydrates the member summary after a reload
+  // (audit issue #115): the token survives in the cookie but the
+  // summary lives in per-load state, so without this the header fell
+  // back to a generic label until the member visited a page that
+  // happened to set it. One GET /uc/me when a token exists and the
+  // summary is missing; repeat calls while a fetch is in flight
+  // share it. Like clearSession it cannot use useApi (the cycle),
+  // so it mirrors useApi's base choice and sends the token header
+  // itself. A failed restore is silent: the header keeps its
+  // fallback and the route middleware still gates on the token.
+  let restoreInFlight: Promise<void> | null = null
+  function restoreMember(): Promise<void> {
+    if (member.value !== null || !token.value) {
+      return Promise.resolve()
+    }
+    if (restoreInFlight !== null) {
+      return restoreInFlight
+    }
+    restoreInFlight = (async () => {
+      try {
+        const config = useRuntimeConfig()
+        const base = import.meta.server
+          ? (config.apiBaseUrl || config.public.apiBaseUrl)
+          : config.public.apiBaseUrl
+        if (typeof base !== 'string' || base === '') {
+          return
+        }
+        const response = await fetch(`${base}/uc/me`, {
+          headers: { 'access-auth-token': token.value as string },
+        })
+        if (!response.ok) {
+          return
+        }
+        member.value = (await response.json()) as MemberSummary
+      } catch {
+        // Unreachable api or a non-JSON answer: keep the fallback.
+      } finally {
+        restoreInFlight = null
+      }
+    })()
+    return restoreInFlight
+  }
+
+  return { token, member, loggedIn, setSession, clearSession, restoreMember }
 }

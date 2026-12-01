@@ -91,6 +91,31 @@ func sampleFill(mkt string) events.TradeFill {
 	}
 }
 
+// TestHubOrdersSelfTradeDeliversBothSides pins the self-trade policy
+// (ADR-0014, audit issue #106): when buyer and seller are the same
+// Member, the member receives BOTH personal fills — buy and sell —
+// each naming its own order and fee. On main the sell side was
+// suppressed, leaving the member's feed missing a fill their Journal
+// carries.
+func TestHubOrdersSelfTradeDeliversBothSides(t *testing.T) {
+	h := testHub()
+	alice := newTarget("alice", 8)
+	h.Subscribe(alice, "orders")
+
+	f := sampleFill("BTC/USDT")
+	f.SellMemberID = "alice" // alice crosses her own resting sell
+	h.ingest(fillEnv(t, "fill-self", time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC), f))
+
+	buy := alice.recv(t)["data"].(map[string]any)
+	if buy["orderId"] != "ob1" || buy["side"] != "buy" || buy["fee"] != "0.0000002" {
+		t.Errorf("self-trade buy fill wrong: %v", buy)
+	}
+	sell := alice.recv(t)["data"].(map[string]any)
+	if sell["orderId"] != "os1" || sell["side"] != "sell" || sell["fee"] != "0.01000002" {
+		t.Errorf("self-trade sell fill missing or wrong: %v", sell)
+	}
+}
+
 // The trades channel is the sanitized projection of trade.fill: the wire
 // shape is market's Trade (backend-wires §2) — no Member or Order
 // identifier anywhere.

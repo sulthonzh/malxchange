@@ -16,7 +16,14 @@ const props = defineProps<{
   codeBody?: Record<string, string>
 }>()
 
-const emit = defineEmits<{ (event: 'sent'): void }>()
+const emit = defineEmits<{
+  (event: 'sent'): void
+  // 'failed' carries the server's named error (audit issue #116): the
+  // parent renders it in the form's error slot. It is a DISTINCT
+  // event — the button used to emit 'sent' from its catch block, so
+  // every call site announced a code that never went out.
+  (event: 'failed', message: string): void
+}>()
 
 const { apiFetch } = useApi()
 
@@ -43,9 +50,13 @@ async function send(): Promise<void> {
         timer = undefined
       }
     }, 1000)
-  } catch {
-    // The parent form surfaces the named error; the button stays ready.
-    emit('sent')
+  } catch (error) {
+    // No 'sent', no cooldown: nothing went out, so the member can
+    // retry at once, and the parent surfaces the server's sentence
+    // through 'failed' (audit issue #116).
+    emit('failed', error instanceof Error ? error.message : 'The code could not be sent.')
+  } finally {
+    sending.value = false
   }
 }
 </script>

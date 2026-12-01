@@ -336,6 +336,76 @@ func TestSettlementFoldsExactlyOnce(t *testing.T) {
 	}
 }
 
+// TestSelfFillSettlesBothSides pins the settlement leg of the
+// self-trade policy (ADR-0014, audit issue #106): a Fill whose buyer
+// and seller are the SAME Member settles as two ordinary half-fills —
+// both holds consumed, both sides credited gross minus their own Fee —
+// exactly once under redelivery, and the fold holds.
+func TestSelfFillSettlesBothSides(t *testing.T) {
+	s := newStack(t)
+
+	s.produce(events.TopicMemberRegister, "m-alice", events.MemberRegistered{MemberID: "alice"})
+	s.drain(t)
+
+	// Fund BOTH sides (per the review checklist: fill-producing tests
+	// fund and freeze both sides first — here both sides are alice).
+	for _, f := range []struct{ c, amt string }{{"USDT", "1000"}, {"BTC", "1"}} {
+		if err := Credit(context.Background(), s.pool, "alice", f.c, KindAdjustment,
+			"test faucet", "it-faucet:alice:"+f.c, money.MustParse(f.amt), "", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Freeze(context.Background(), s.pool, "ob1", "alice", "BTC/USDT", "buy", "USDT", money.MustParse("10.00002")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Freeze(context.Background(), s.pool, "os1", "alice", "BTC/USDT", "sell", "BTC", money.MustParse("0.0002")); err != nil {
+		t.Fatal(err)
+	}
+
+	fill := events.TradeFill{
+		Market: "BTC/USDT", Seq: 8,
+		BuyOrderID: "ob1", SellOrderID: "os1",
+		BuyMemberID: "alice", SellMemberID: "alice", TakerSide: "buy",
+		Price: "50000.10", Amount: "0.0002", Turnover: "10.00002", BuyTurnover: "10.00002",
+		BuyFee: "0.0000002", SellFee: "0.01",
+	}
+	s.produce(events.TopicTradeFill, "BTC/USDT", fill)
+	s.crashAfter(t) // commit + "death"; offsets not committed
+	s.drain(t)      // redelivery must not double-settle either side
+
+	// USDT: the buy hold (10.00002) is consumed; the sell side credits
+	// gross minus its fee (10.00002 − 0.01) → 1000 − 10.00002 + 9.99002.
+	avail, frozen := s.balance(t, "alice", "USDT")
+	s.mustEqual(t, "alice USDT avail", avail, "999.98")
+	s.mustEqual(t, "alice USDT frozen", frozen, "0")
+	// BTC: the sell hold (0.0002) is consumed; the buy side credits
+	// gross minus its fee (0.0002 − 0.0000002) → 0.9998 + 0.0001998.
+	avail, frozen = s.balance(t, "alice", "BTC")
+	s.mustEqual(t, "alice BTC avail", avail, "0.9999998")
+	s.mustEqual(t, "alice BTC frozen", frozen, "0")
+
+	// Exactly six fill entries for the self-fill — redelivery did not
+	// duplicate either side.
+	var n int
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM journal WHERE idem_key LIKE 'fill:BTC/USDT:8:%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 6 {
+		t.Fatalf("self-fill journal entries = %d, want 6 (hold, credit, fee × 2 sides)", n)
+	}
+
+	folds, err := VerifyFold(context.Background(), s.pool, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range folds {
+		if !f.OK {
+			t.Errorf("fold broken for %s: ledger %s/%s journal %s/%s", f.Coin, f.LedgerAvail, f.LedgerFrozen, f.JournalAvail, f.JournalFrozen)
+		}
+	}
+}
+
 // TestFillAgainstUnheldOrderFailsLoudly is the audit #112 regression:
 // a Fill whose sell Order has no open hold must fail the settlement
 // batch even when the seller has OTHER funds frozen (the aggregate

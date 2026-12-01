@@ -168,7 +168,3 @@ func poisonCoin(env events.Envelope) string {
 	}
 	return base
 }
-
-// jsonUnmarshal is json.Unmarshal (kept for symmetry with the exchange
-// consumer's decode errors).
-func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }

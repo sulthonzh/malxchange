@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLoadDefaults(t *testing.T) {
 	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
@@ -60,5 +63,103 @@ func TestPGURLCarriesSearchPath(t *testing.T) {
 	u := PG{Host: "db", Port: "5432", Database: "malxchange", User: "wallet", Password: "p/w", Schema: "wallet"}.URL()
 	if want := "postgres://wallet:p%2Fw@db:5432/malxchange?search_path=wallet&sslmode=disable"; u != want {
 		t.Errorf("URL = %q, want %q", u, want)
+	}
+}
+
+// Issue #113: a split deployment pointing at a managed Postgres must be
+// able to demand TLS — MAL_PG_SSLMODE is honored, not hardcoded off.
+func TestLoadHonorsSSLMode(t *testing.T) {
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_PG_SSLMODE", "require")
+
+	cfg, err := Load("api")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PG.SSLMode != "require" {
+		t.Fatalf("SSLMode = %q, want require", cfg.PG.SSLMode)
+	}
+	u := cfg.PG.URL()
+	if want := "sslmode=require"; !strings.Contains(u, want) {
+		t.Errorf("URL = %q, want it to contain %q", u, want)
+	}
+}
+
+func TestLoadRejectsBogusSSLMode(t *testing.T) {
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_PG_SSLMODE", "sometimes")
+	if _, err := Load("api"); err == nil {
+		t.Fatal("Load should reject an unknown MAL_PG_SSLMODE")
+	}
+}
+
+// Issue #113: managed-Kafka knobs parse from the environment.
+func TestLoadKafkaTLSFlags(t *testing.T) {
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_KAFKA_SEEDS", "broker1.example.com:9093, broker2.example.com:9093")
+	t.Setenv("MAL_KAFKA_TLS", "true")
+
+	cfg, err := Load("api")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Kafka.TLS || cfg.Kafka.TLSSkipVerify {
+		t.Errorf("Kafka TLS flags = %+v, want TLS on, skip-verify off", cfg.Kafka)
+	}
+	if len(cfg.Kafka.Seeds) != 2 || cfg.Kafka.Seeds[1] != "broker2.example.com:9093" {
+		t.Errorf("Kafka seeds = %v", cfg.Kafka.Seeds)
+	}
+}
+
+// Issue #114: the pool cap is wired from the environment and defaulted
+// so the fleet stays under Postgres' max_connections.
+func TestLoadPoolMaxConns(t *testing.T) {
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_PG_MAX_CONNS", "")
+
+	cfg, err := Load("api")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PG.MaxConns != 8 {
+		t.Errorf("default MaxConns = %d, want 8", cfg.PG.MaxConns)
+	}
+
+	t.Setenv("MAL_PG_MAX_CONNS", "3")
+	cfg, err = Load("api")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PG.MaxConns != 3 {
+		t.Errorf("MaxConns = %d, want 3", cfg.PG.MaxConns)
+	}
+
+	t.Setenv("MAL_PG_MAX_CONNS", "lots")
+	if _, err := Load("api"); err == nil {
+		t.Fatal("Load should reject a non-numeric MAL_PG_MAX_CONNS")
+	}
+}
+
+// Issue #87: the shipped placeholder must never boot as a real secret.
+func TestLoadRefusesPlaceholderSecrets(t *testing.T) {
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_PG_PASSWORD", "replace-me")
+	if _, err := Load("api"); err == nil {
+		t.Fatal("Load should refuse the replace-me placeholder as PG password")
+	}
+
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_PASSWORD", "replace-me")
+	if _, err := Load("api"); err == nil {
+		t.Fatal("Load should refuse the replace-me placeholder as Kafka password")
 	}
 }

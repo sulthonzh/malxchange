@@ -20,6 +20,10 @@ services:
       - "127.0.0.1:9092:29092"
   btcd:
     profiles: ["test"]
+    # The base service wraps the binary in a sh -c entrypoint for the
+    # simnet/mainnet flag (issue #89); the test profile passes raw argv,
+    # so restore the binary entrypoint.
+    entrypoint: ["btcd"]
     command:
       - --simnet
       - --txindex
@@ -36,6 +40,7 @@ services:
 
   ltcd:
     profiles: ["test"]
+    entrypoint: ["ltcd"]
     command:
       - --simnet
       # --txindex for parity with btcd: RPC.Depth/getrawtransaction needs

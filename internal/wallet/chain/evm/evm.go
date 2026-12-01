@@ -273,18 +273,44 @@ func (c *Client) TxExists(ctx context.Context, txid string, height int64) (bool,
 	return r.BlockNumber.Int64() == height, nil
 }
 
-// Depth is tip - inclusion_height + 1; -1 when the chain no longer
-// knows the tx (no receipt is not an error).
+// Depth is tip - inclusion_height + 1 (see the chain.Watcher
+// contract): 0 while the tx is known but unmined, -1 only when the
+// node definitively does not know it, and an error when the node
+// cannot answer. Audit #111: a missing receipt used to mean -1 even
+// for a fresh mempool broadcast (and even on RPC errors), filing
+// false eviction incidents for every new send.
 func (c *Client) Depth(ctx context.Context, txid string) (int64, error) {
+	hash := common.HexToHash(txid)
 	r, err := rpc(c, func(cl *ethclient.Client) (*types.Receipt, error) {
-		return cl.TransactionReceipt(ctx, common.HexToHash(txid))
+		return cl.TransactionReceipt(ctx, hash)
 	})
-	if err != nil || r == nil {
+	if err != nil {
+		if !errors.Is(err, ethereum.NotFound) {
+			return 0, err
+		}
+		// No receipt: evicted, or still in the mempool. Ask whether
+		// the node knows the tx at all before calling it an eviction.
+		known, kerr := rpc(c, func(cl *ethclient.Client) (bool, error) {
+			_, _, err := cl.TransactionByHash(ctx, hash)
+			if errors.Is(err, ethereum.NotFound) {
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if kerr != nil {
+			return 0, kerr
+		}
+		if known {
+			return 0, nil
+		}
 		return -1, nil
+	}
+	if r == nil {
+		return 0, errors.New("evm: empty receipt")
 	}
 	tip, err := c.Height(ctx)
 	if err != nil {
-		return -1, err
+		return 0, err
 	}
 	return tip - r.BlockNumber.Int64() + 1, nil
 }

@@ -38,6 +38,7 @@ type CoinRecon struct {
 	ColdOut       string `json:"coldOut"`       // hot→cold confirmed
 	ColdIn        string `json:"coldIn"`        // recorded cold→hot
 	InFlight      string `json:"inFlight"`      // withdrawals broadcast, unconfirmed
+	Pending       string `json:"pending"`       // withdrawals debited, not yet broadcast
 	ExpectedHot   string `json:"expectedHot"`
 	ChainHot      string `json:"chainHot"` // "" when no chain client
 	Unswept       string `json:"unswept"`  // deposit-side funds not yet consolidated
@@ -47,12 +48,20 @@ type CoinRecon struct {
 
 // ReconcileCoin computes one Coin's hot-wallet reconciliation:
 //
-//	expected = ledger + fees + coldIn − coldOut − inFlight − unswept
+//	expected = ledger + fees + coldIn − coldOut − inFlight − unswept + pending
 //	delta    = expected − chainHot
 //
 // Fees collected stay chain-side in the hot wallet (they are internal
 // accounting), so they reconcile positively; unswept deposits and
 // in-flight (broadcast, unconfirmed) withdrawals explain the rest.
+//
+// Pending withdrawals are their own component (audit #111): the
+// Ledger debit lands at request time, but until broadcast the funds
+// still sit in the hot wallet, so the gross debit is added back —
+// counting only broadcast read not-OK whenever a withdrawal merely
+// awaited audit, approval, or signing. Failed withdrawals carry the
+// same outstanding debit (funds never left, or came back in a reorg),
+// so they are pending too, until an Employee retries or refunds.
 func ReconcileCoin(ctx context.Context, db DB, c Coin) (CoinRecon, error) {
 	rc := CoinRecon{Coin: c.Name}
 	one := func(sql string, args ...any) (decimal.Decimal, error) {
@@ -80,6 +89,9 @@ func ReconcileCoin(ctx context.Context, db DB, c Coin) (CoinRecon, error) {
 		return rc, err
 	}
 	if rc.InFlight, err = str(`SELECT COALESCE(SUM(net),0) FROM withdrawals WHERE coin = $1 AND state = 'broadcast'`, c.Name); err != nil {
+		return rc, err
+	}
+	if rc.Pending, err = str(`SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE coin = $1 AND state IN ('audit','approved','signed','broadcast','failed')`, c.Name); err != nil {
 		return rc, err
 	}
 	// Deposit-side unswept funds: UTXO families read the local index;
@@ -122,7 +134,8 @@ func ReconcileCoin(ctx context.Context, db DB, c Coin) (CoinRecon, error) {
 		Add(money.MustParse(rc.ColdIn)).
 		Sub(money.MustParse(rc.ColdOut)).
 		Sub(money.MustParse(rc.InFlight)).
-		Sub(money.MustParse(rc.Unswept))
+		Sub(money.MustParse(rc.Unswept)).
+		Add(money.MustParse(rc.Pending))
 	rc.ExpectedHot = expected.String()
 	if h, ok := HotBalanceOf(ctx, c); ok {
 		rc.ChainHot = h

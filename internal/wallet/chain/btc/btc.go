@@ -361,8 +361,11 @@ func (r *RPC) TxExists(ctx context.Context, txid string, height int64) (bool, er
 	return false, nil
 }
 
-// Depth is the confirmation count of a known tx; -1 when the chain
-// no longer knows it (reorged out / mempool-only).
+// Depth is the confirmation count of a tx (see the chain.Watcher
+// contract): 0 while the tx is mempool-only, -1 only when the node
+// definitively does not know it, and an error when the node cannot
+// answer. Audit #111: 0-confirmation (fresh broadcast) used to return
+// -1 and was misread downstream as a reorg eviction.
 func (r *RPC) Depth(ctx context.Context, txid string) (int64, error) {
 	var verbose struct {
 		Confirmations int64 `json:"confirmations"`
@@ -372,10 +375,13 @@ func (r *RPC) Depth(ctx context.Context, txid string) (int64, error) {
 		if errors.Is(err, ErrNotFound) {
 			return -1, nil
 		}
-		return -1, err
+		return 0, err
 	}
-	if verbose.Confirmations <= 0 {
-		return -1, nil // 0 confirmations = mempool only
+	switch {
+	case verbose.Confirmations < 0:
+		return -1, nil // conflicted out of the mempool by a reorg
+	case verbose.Confirmations == 0:
+		return 0, nil // known to the node, not yet mined
 	}
 	return verbose.Confirmations, nil
 }

@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -235,5 +239,49 @@ func TestDepositAmountExactness(t *testing.T) {
 	d := decimal.New(123456789, -8)
 	if s := d.String(); s != "1.23456789" {
 		t.Fatalf("decimal: %s", s)
+	}
+}
+
+// TestDepthMempoolVsEvictedVsError pins the chain.Watcher Depth
+// contract (audit #111): a tx sitting in the mempool (0
+// confirmations) is depth 0 — pending, NOT evicted; only RPC -5
+// (unknown to the node) is -1; a transport/RPC failure is an error,
+// never an eviction verdict.
+func TestDepthMempoolVsEvictedVsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params []any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		txid, _ := req.Params[0].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch txid {
+		case "mempool":
+			fmt.Fprint(w, `{"result":{"confirmations":0},"error":null}`)
+		case "mined":
+			fmt.Fprint(w, `{"result":{"confirmations":3},"error":null}`)
+		case "gone":
+			fmt.Fprint(w, `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"}}`)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	rpc, err := NewRPC(famBTC, srv.URL, "u", "p", false, netSim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if d, err := rpc.Depth(ctx, "mempool"); err != nil || d != 0 {
+		t.Errorf("mempool depth = %d, %v; want 0, nil (pending, not evicted)", d, err)
+	}
+	if d, err := rpc.Depth(ctx, "mined"); err != nil || d != 3 {
+		t.Errorf("mined depth = %d, %v; want 3, nil", d, err)
+	}
+	if d, err := rpc.Depth(ctx, "gone"); err != nil || d != -1 {
+		t.Errorf("unknown depth = %d, %v; want -1, nil", d, err)
+	}
+	if _, err := rpc.Depth(ctx, "boom"); err == nil {
+		t.Error("RPC failure must surface as an error, not an eviction")
 	}
 }

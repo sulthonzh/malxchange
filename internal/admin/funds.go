@@ -176,14 +176,25 @@ func (s *Server) handleAdjustment(w http.ResponseWriter, r *http.Request) {
 		s.writeWalletErr(w, err)
 		return
 	}
+	// The adjustment has COMMITTED in the wallet (audit issue #105):
+	// pin the audit row now — Force keeps it even when the after-
+	// snapshot read below fails and the handler answers 502/503, the
+	// exact path that used to drop the row of a movement that had
+	// already happened. The sibling sweep found no other handler with
+	// this mutate-then-snapshot shape: coinconfig already guards its
+	// snapshot (it logs and answers 200), and the withdrawal/ops/member
+	// handlers answer from the mutation's own result.
+	if entry := auditEntry(r); entry != nil {
+		entry.Force = true
+		entry.Target = req.Member
+		entry.Before = mustJSON(before)
+	}
 	after, err := s.wallet.accounts(ctx, req.Member)
 	if err != nil {
 		s.writeWalletErr(w, err)
 		return
 	}
 	if entry := auditEntry(r); entry != nil {
-		entry.Target = req.Member
-		entry.Before = mustJSON(before)
 		entry.After = mustJSON(after)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "applied": applied})

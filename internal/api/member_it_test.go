@@ -511,6 +511,26 @@ func TestRegisterRejectsDuplicateEmail(t *testing.T) {
 	}
 }
 
+// TestRegisterCodePerIPRateLimit is the audit issue #104 acceptance:
+// one source pumping register codes at DISTINCT targets (which slip
+// past the per-target cooldown) is answered 429 once the per-IP
+// hourly budget is spent. Red on main (no limiter — every request
+// answered 200), green after.
+func TestRegisterCodePerIPRateLimit(t *testing.T) {
+	s := newStack(t)
+	limit := (&APIEnv{}).rateLimitCodePerHour()
+	for i := 0; i < limit; i++ {
+		email := fmt.Sprintf("pump-%d@example.com", i)
+		if status, body := s.post("/api/uc/register/code", map[string]string{"email": email}, ""); status != http.StatusOK {
+			t.Fatalf("request %d within budget: status %d body %v", i+1, status, body)
+		}
+	}
+	if status, body := s.post("/api/uc/register/code",
+		map[string]string{"email": "pump-over@example.com"}, ""); status != http.StatusTooManyRequests {
+		t.Fatalf("request past the per-IP cap: status %d body %v, want 429", status, body)
+	}
+}
+
 // testLogger is a quiet logger for ITs (failures carry the evidence).
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))

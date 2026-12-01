@@ -21,6 +21,7 @@
     </el-table>
     <p v-if="entries.length === 0" class="uc-record__muted">No records yet.</p>
     <p v-if="loadError !== ''" class="uc-record__error" role="alert">{{ loadError }}</p>
+    <el-button v-if="nextCursor !== ''" :loading="loadingMore" @click="loadMore">Load more</el-button>
   </div>
 </template>
 
@@ -30,23 +31,58 @@ import type { JournalEntry } from '~/utils/funds'
 
 definePageMeta({ middleware: 'member' })
 
-const { apiFetch } = useApi()
+const { apiFetch, apiFetchPage } = useApi()
 
 const coins = ref<string[]>([])
 const entries = ref<JournalEntry[]>([])
+const nextCursor = ref('')
+const loadingMore = ref(false)
 const filter = reactive({ coin: '' })
 const loadError = ref('')
 
 useHead({ title: 'Records' })
 
+function recordsPath(cursor: string): string {
+  const params = new URLSearchParams()
+  if (filter.coin !== '') {
+    params.set('coin', filter.coin)
+  }
+  if (cursor !== '') {
+    params.set('cursor', cursor)
+  }
+  const query = params.toString()
+  return `/uc/wallet/records${query === '' ? '' : `?${query}`}`
+}
+
 async function reload(): Promise<void> {
   loadError.value = ''
+  nextCursor.value = ''
   try {
-    const query = filter.coin === '' ? '' : `?coin=${encodeURIComponent(filter.coin)}`
-    entries.value = await apiFetch<JournalEntry[]>(`/uc/wallet/records${query}`)
+    const page = await apiFetchPage<JournalEntry[]>(recordsPath(''))
+    entries.value = page.data
+    nextCursor.value = page.nextCursor
   } catch (error) {
     entries.value = []
     loadError.value = error instanceof Error ? error.message : 'The records could not be loaded.'
+  }
+}
+
+// The Journal is append-only and unbounded; the endpoint serves it in
+// keyset pages (audit issue #102) and Load more follows the cursor.
+async function loadMore(): Promise<void> {
+  if (nextCursor.value === '' || loadingMore.value) {
+    return
+  }
+  loadingMore.value = true
+  loadError.value = ''
+  try {
+    const page = await apiFetchPage<JournalEntry[]>(recordsPath(nextCursor.value))
+    entries.value = [...entries.value, ...page.data]
+    nextCursor.value = page.nextCursor
+  } catch (error) {
+    loadError.value = error instanceof Error ? error.message : 'More records could not be loaded.'
+  } finally {
+    loadingMore.value = false
   }
 }
 

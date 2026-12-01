@@ -14,6 +14,10 @@ export default defineConfig({
   resolve: {
     alias: {
       '~': fileURLToPath(new URL('./src', import.meta.url)),
+      // Nuxt rewrites template asset URLs (src="~/assets/...") to
+      // bare assets/... imports; under plain vitest they must land
+      // on src/assets (lets component specs mount SiteHeader).
+      assets: fileURLToPath(new URL('./src/assets', import.meta.url)),
     },
   },
   test: {

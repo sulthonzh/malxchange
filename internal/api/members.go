@@ -33,11 +33,13 @@ type memberAPI struct {
 }
 
 // RegisterMember mounts the member identity routes on the PUBLIC mux
-// (Caddy proxies /api/* to this listener without stripping).
+// (Caddy proxies /api/* to this listener without stripping). The
+// anonymous auth/code routes carry per-IP rate limits (audit issue
+// #104) on top of the per-email lockout and per-target code cooldown.
 func (a *memberAPI) RegisterMember(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/uc/register/code", a.handleRegisterCode)
-	mux.HandleFunc("POST /api/uc/register", a.handleRegister)
-	mux.HandleFunc("POST /api/uc/login", a.handleLogin)
+	mux.HandleFunc("POST /api/uc/register/code", a.limitIP("code", a.env.rateLimitCodePerHour(), a.handleRegisterCode))
+	mux.HandleFunc("POST /api/uc/register", a.limitIP("register", a.env.rateLimitRegisterPerHour(), a.handleRegister))
+	mux.HandleFunc("POST /api/uc/login", a.limitIP("login", a.env.rateLimitLoginPerHour(), a.handleLogin))
 	mux.HandleFunc("POST /api/uc/logout", a.withSession(a.handleLogout))
 	mux.HandleFunc("GET /api/uc/me", a.withSession(a.handleMe))
 	mux.HandleFunc("GET /api/uc/sessions", a.withSession(a.handleSessions))
@@ -120,6 +122,7 @@ func (a *memberAPI) handleRegisterCode(w http.ResponseWriter, r *http.Request) {
 	}
 	var code string
 	var tooSoon bool
+	var capped bool
 	err := pgx.BeginFunc(r.Context(), a.pool, func(tx pgx.Tx) error {
 		recent, err := recentCode(r.Context(), tx, purposeRegister, email, a.env.CodeCooldown)
 		if err != nil {
@@ -129,6 +132,15 @@ func (a *memberAPI) handleRegisterCode(w http.ResponseWriter, r *http.Request) {
 		if recent {
 			return nil
 		}
+		// The aggregate daily cap (audit issue #104): per-target
+		// cooldown alone lets one source farm codes across targets.
+		capped, err = a.consumeCodeBudget(r.Context(), email)
+		if err != nil {
+			return err
+		}
+		if capped {
+			return nil
+		}
 		// The plaintext exists only in this closure; delivery happens
 		// after commit so a failed send never strands an unusable row.
 		code, err = issueCode(r.Context(), tx, purposeRegister, email, a.env.CodeTTL)
@@ -136,6 +148,11 @@ func (a *memberAPI) handleRegisterCode(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		writeErr(w, a.log, err)
+		return
+	}
+	if capped {
+		WriteError(w, http.StatusTooManyRequests,
+			"Too many verification codes were requested today. Try again tomorrow.")
 		return
 	}
 	if tooSoon {

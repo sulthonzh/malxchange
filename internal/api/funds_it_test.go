@@ -557,6 +557,93 @@ func TestRecordsList(t *testing.T) {
 	}
 }
 
+// recordsPage fetches one records page and its next-page cursor.
+func (s *fundsStack) recordsPage(token, cursor string) (int, []map[string]any, string) {
+	s.t.Helper()
+	path := "/api/uc/wallet/records"
+	if cursor != "" {
+		path += "?cursor=" + url.QueryEscape(cursor)
+	}
+	req, err := http.NewRequest(http.MethodGet, s.rest.URL+path, nil)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	req.Header.Set("access-auth-token", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var rows []map[string]any
+	if resp.StatusCode == http.StatusOK {
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			s.t.Fatalf("records page does not decode: %v (body %.200s)", err, raw)
+		}
+	}
+	return resp.StatusCode, rows, resp.Header.Get(journalNextCursorHeader)
+}
+
+// TestRecordsPaginationBeyondProxyCap is the audit issue #102
+// acceptance: a member whose Journal renders past the proxy's 1 MB
+// read cap still gets records — one full keyset page plus a cursor,
+// page by page to the end. On main the unbounded answer truncated at
+// the proxy and the endpoint answered 503. The seed writes Journal
+// rows directly (fixture generation only — every assertion goes
+// through the served endpoint).
+func TestRecordsPaginationBeyondProxyCap(t *testing.T) {
+	s := newFundsStack(t)
+	token, memberID := s.registerMember("paged@example.com")
+
+	const seeded = 6000 // ≈1.2 MB of member-facing JSON at ~200 B/row
+	if _, err := s.walPool.Exec(context.Background(), `
+		INSERT INTO journal (id, member_id, coin, kind, avail_delta, frozen_delta,
+		                     amount, reason, idem_key, created_at)
+		SELECT gen_random_uuid(), $1, 'USDT', 'adjustment', 1, 0, 1,
+		       'pagination seed', 'it-seed:' || g,
+		       TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * INTERVAL '1 second'
+		FROM generate_series(1, $2) AS g`, memberID, seeded); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		status, rows, next := s.recordsPage(token, cursor)
+		if status != http.StatusOK {
+			t.Fatalf("page %d: status %d, want 200", pages+1, status)
+		}
+		if len(rows) == 0 {
+			t.Fatalf("page %d is empty before the seed ran out", pages+1)
+		}
+		if pages == 0 && len(rows) != recordsPageSize {
+			t.Fatalf("first page = %d rows, want a full page of %d", len(rows), recordsPageSize)
+		}
+		for _, row := range rows {
+			at, _ := row["at"].(string)
+			if seen[at] {
+				t.Fatalf("row at %s served twice — keyset pages overlap", at)
+			}
+			seen[at] = true
+		}
+		pages++
+		if next == "" {
+			break
+		}
+		cursor = next
+		if pages > seeded/recordsPageSize+2 {
+			t.Fatal("pagination does not terminate")
+		}
+	}
+	if len(seen) != seeded {
+		t.Fatalf("walked %d distinct rows over %d pages, want the full %d", len(seen), pages, seeded)
+	}
+}
+
 // TestWithdrawAddressBookCRUD walks the api-owned withdrawal address
 // book: add, list, relabel, delete — plus the guards (unknown Coin,
 // duplicate, another member's entry invisible and undeletable).

@@ -22,7 +22,6 @@ func (e *Engine) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	e.Log.Info("RECOVER-DEBUG", "markets", len(cfgs))
 	for market, cfg := range cfgs {
 		restored, lastSeq, err := loadOpenOrders(ctx, e.Pool, cfg)
 		if err != nil {

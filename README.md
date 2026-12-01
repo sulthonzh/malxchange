@@ -99,7 +99,11 @@ cd malxchange
 ### 2. Configure
 ```bash
 cp deploy/env.example deploy/.env
-# Edit deploy/.env — set passwords and domains.
+# Edit deploy/.env — set passwords and domains. Every `replace-me`
+# placeholder MUST be replaced: compose refuses to start while a
+# secret is unset, and the services refuse to boot on the placeholder
+# itself (issue #87) — there is no path that runs production on the
+# shipped example values.
 # Better: run install/install.sh — it generates every secret, boots the
 # stack, and bootstraps the first Employee (see install/README.md).
 ```
@@ -121,7 +125,7 @@ cd deploy
 docker compose -f docker-compose.yaml up -d
 ```
 
-This starts everything: Postgres, Redpanda, the 5 Go services, both frontends (member web + admin), and Caddy. Chain nodes are opt-in: `--profile chains` adds in-compose btcd/ltcd (mainnet by default — the sync wants 100GB+ of disk, which the installer's preflight checks), or point `MAL_BTCD_URL`/`MAL_LTCD_URL` at external nodes; without either, the wallet runs watch-only until configured.
+This starts everything: Postgres, Redpanda, the 5 Go services, both frontends (member web + admin), and Caddy. Chain nodes are opt-in: `--profile chains` adds in-compose btcd/ltcd (simnet by default — set `MAL_CHAIN_NET=mainnet` + `MAL_WALLET_NET=mainnet` for a mainnet sync, which wants 100GB+ of disk; the installer's preflight checks it when chains are enabled), or point `MAL_BTCD_URL`/`MAL_LTCD_URL` at external nodes; without either, the wallet runs watch-only until configured.
 
 ### 4. Access
 - **Member**: https://yourdomain.com

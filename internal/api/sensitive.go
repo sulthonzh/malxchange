@@ -43,8 +43,8 @@ const (
 func (a *memberAPI) RegisterSensitive(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/uc/password/change/code", a.withSession(a.handlePasswordChangeCode))
 	mux.HandleFunc("POST /api/uc/password/change", a.withSession(a.handlePasswordChange))
-	mux.HandleFunc("POST /api/uc/password/forgot/code", a.handleForgotCode)
-	mux.HandleFunc("POST /api/uc/password/forgot/reset", a.handleForgotReset)
+	mux.HandleFunc("POST /api/uc/password/forgot/code", a.limitIP("code", a.env.rateLimitCodePerHour(), a.handleForgotCode))
+	mux.HandleFunc("POST /api/uc/password/forgot/reset", a.limitIP("code", a.env.rateLimitCodePerHour(), a.handleForgotReset))
 	mux.HandleFunc("POST /api/uc/email/change/request", a.withSession(a.handleEmailChangeRequest))
 	mux.HandleFunc("POST /api/uc/email/change/confirm", a.withSession(a.handleEmailChangeConfirm))
 	mux.HandleFunc("POST /api/uc/phone/bind", a.withSession(a.handlePhoneBind))
@@ -101,8 +101,10 @@ func (a *memberAPI) loadMember(ctx context.Context, id string) (memberRecord, er
 var errMemberNotFound = errors.New("member not found")
 
 // sendEmailCode issues a purpose-scoped code to the member's email and
-// delivers it, honoring the per-target cooldown. tooSoon means the
-// caller should answer 429 without having sent anything new.
+// delivers it, honoring the per-target cooldown and the aggregate
+// daily cap (audit issue #104). tooSoon means the caller should answer
+// 429 without having sent anything new; a reached cap comes back as
+// errCodeDailyCap so the caller can answer its own 429 sentence.
 func (a *memberAPI) sendEmailCode(ctx context.Context, email, purpose, action string) (tooSoon bool, err error) {
 	var code string
 	err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
@@ -113,6 +115,13 @@ func (a *memberAPI) sendEmailCode(ctx context.Context, email, purpose, action st
 		tooSoon = recent
 		if recent {
 			return nil
+		}
+		capped, err := a.consumeCodeBudget(ctx, email)
+		if err != nil {
+			return err
+		}
+		if capped {
+			return errCodeDailyCap
 		}
 		code, err = issueCode(ctx, tx, purpose, email, a.env.CodeTTL)
 		return err
@@ -148,6 +157,10 @@ func (a *memberAPI) handlePasswordChangeCode(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	tooSoon, err := a.sendEmailCode(r.Context(), m.Email, purposePasswordChange, "change your password")
+	if errors.Is(err, errCodeDailyCap) {
+		WriteError(w, http.StatusTooManyRequests, "Too many verification codes were requested today. Try again tomorrow.")
+		return
+	}
 	if err != nil {
 		WriteError(w, http.StatusServiceUnavailable, "We could not send the verification email right now. Try again shortly.")
 		return
@@ -234,6 +247,10 @@ func (a *memberAPI) handleForgotCode(w http.ResponseWriter, r *http.Request) {
 	}
 	if exists {
 		tooSoon, err := a.sendEmailCode(r.Context(), email, purposePasswordReset, "reset your password")
+		if errors.Is(err, errCodeDailyCap) {
+			WriteError(w, http.StatusTooManyRequests, "Too many verification codes were requested today. Try again tomorrow.")
+			return
+		}
 		if err != nil {
 			WriteError(w, http.StatusServiceUnavailable, "We could not send the verification email right now. Try again shortly.")
 			return
@@ -331,6 +348,7 @@ func (a *memberAPI) handleEmailChangeRequest(w http.ResponseWriter, r *http.Requ
 	// account's current contact, the new proves control of the target.
 	var oldCode, newCode string
 	var tooSoon bool
+	var capped bool
 	err = pgx.BeginFunc(r.Context(), a.pool, func(tx pgx.Tx) error {
 		for _, step := range []struct {
 			purpose, target string
@@ -347,6 +365,15 @@ func (a *memberAPI) handleEmailChangeRequest(w http.ResponseWriter, r *http.Requ
 				tooSoon = true
 				return nil
 			}
+			// Aggregate daily cap (audit issue #104), keyed by the
+			// account: both codes of the pair count.
+			capped, err = a.consumeCodeBudget(r.Context(), s.MemberID)
+			if err != nil {
+				return err
+			}
+			if capped {
+				return nil
+			}
 			code, err := issueCode(r.Context(), tx, step.purpose, step.target, a.env.CodeTTL)
 			if err != nil {
 				return err
@@ -357,6 +384,10 @@ func (a *memberAPI) handleEmailChangeRequest(w http.ResponseWriter, r *http.Requ
 	})
 	if err != nil {
 		writeErr(w, a.log, err)
+		return
+	}
+	if capped {
+		WriteError(w, http.StatusTooManyRequests, "Too many verification codes were requested today. Try again tomorrow.")
 		return
 	}
 	if tooSoon {
@@ -470,6 +501,10 @@ func (a *memberAPI) handleAuthenticatorCode(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	tooSoon, err := a.sendEmailCode(r.Context(), m.Email, purposeAuthenticatorBind, "bind your authenticator")
+	if errors.Is(err, errCodeDailyCap) {
+		WriteError(w, http.StatusTooManyRequests, "Too many verification codes were requested today. Try again tomorrow.")
+		return
+	}
 	if err != nil {
 		WriteError(w, http.StatusServiceUnavailable, "We could not send the verification email right now. Try again shortly.")
 		return

@@ -2,14 +2,17 @@ package wallet
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -576,52 +579,165 @@ func (r *RPC) resolveIncident(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
-// journalEntries exports a member's full history with exact decimals
-// (spec #22 story 8): JSON by default, CSV for the transfer download.
+// Journal pagination (audit issue #102): the Journal is append-only
+// and unbounded, so the JSON surface serves it in keyset pages ordered
+// by (created_at, id) — the table's insertion order. One page is sized
+// so its JSON stays far below the api proxy's 1 MB read cap; the next
+// page's cursor rides the X-Next-Cursor header so the body stays the
+// bare array it has always been.
+const (
+	journalDefaultPageSize = 200
+	journalMaxPageSize     = 500
+
+	// JournalNextCursorHeader carries the opaque keyset cursor of the
+	// next page when a JSON answer filled its page.
+	JournalNextCursorHeader = "X-Next-Cursor"
+)
+
+// journalCursor is one keyset position: the (created_at, id) of the
+// last line of the page it was minted from.
+type journalCursor struct {
+	At time.Time
+	ID string
+}
+
+func encodeJournalCursor(c journalCursor) string {
+	raw := c.At.UTC().Format(time.RFC3339Nano) + "|" + c.ID
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeJournalCursor(s string) (journalCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return journalCursor{}, fmt.Errorf("journal cursor: %w", err)
+	}
+	at, id, ok := strings.Cut(string(raw), "|")
+	if !ok || id == "" {
+		return journalCursor{}, errors.New("journal cursor: malformed")
+	}
+	ts, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil {
+		return journalCursor{}, fmt.Errorf("journal cursor: %w", err)
+	}
+	return journalCursor{At: ts, ID: id}, nil
+}
+
+// journalPageParams resolves the limit/cursor query pair: a missing
+// limit takes the default, an oversized one clamps to the max, and a
+// malformed limit or cursor is the caller's 400.
+func journalPageParams(q url.Values) (int, *journalCursor, error) {
+	limit := journalDefaultPageSize
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return 0, nil, fmt.Errorf("journal limit %q is not a positive integer", raw)
+		}
+		limit = min(n, journalMaxPageSize)
+	}
+	if raw := q.Get("cursor"); raw != "" {
+		c, err := decodeJournalCursor(raw)
+		if err != nil {
+			return 0, nil, err
+		}
+		return limit, &c, nil
+	}
+	return limit, nil, nil
+}
+
+// journalEntries exports a member's history with exact decimals
+// (spec #22 story 8): JSON by default — one keyset page, with the next
+// page's cursor in X-Next-Cursor when more lines match — and CSV for
+// the transfer download, which streams the full filtered range.
 func (r *RPC) journalEntries(w http.ResponseWriter, req *http.Request) {
 	member := req.PathValue("member")
 	q := req.URL.Query()
-	rows, err := r.DB.Query(req.Context(), `
-		SELECT coin, kind, amount, avail_delta, frozen_delta, reason,
+	limit, cursor, err := journalPageParams(q)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	query := `
+		SELECT id, coin, kind, amount, avail_delta, frozen_delta, reason,
 		       COALESCE(ref_id,''), created_at
 		FROM journal
 		WHERE member_id = $1
 		  AND ($2 = '' OR coin = $2)
 		  AND created_at >= COALESCE(NULLIF($3,'')::timestamptz, to_timestamp(0))
-		  AND created_at <= COALESCE(NULLIF($4,'')::timestamptz, now())
-		ORDER BY created_at, id`, member, q.Get("coin"), q.Get("from"), q.Get("to"))
+		  AND created_at <= COALESCE(NULLIF($4,'')::timestamptz, now())`
+	args := []any{member, q.Get("coin"), q.Get("from"), q.Get("to")}
+	if cursor != nil {
+		query += `
+		  AND (created_at, id) > ($5, $6)`
+		args = append(args, cursor.At, cursor.ID)
+	}
+	query += `
+		ORDER BY created_at, id`
+	if q.Get("format") != "csv" {
+		// One extra row answers "is there a next page" without a count.
+		query += fmt.Sprintf("\n\t\tLIMIT %d", limit+1)
+	}
+	rows, err := r.DB.Query(req.Context(), query, args...)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	defer rows.Close()
+
 	type line struct {
 		Coin, Kind, Amount, AvailDelta, FrozenDelta, Reason, Ref, At string
 	}
-	var lines []line
-	for rows.Next() {
+	scan := func() (string, time.Time, line, error) {
 		var l line
+		var id string
 		var at time.Time
-		if err := rows.Scan(&l.Coin, &l.Kind, &l.Amount, &l.AvailDelta, &l.FrozenDelta,
-			&l.Reason, &l.Ref, &at); err != nil {
+		err := rows.Scan(&id, &l.Coin, &l.Kind, &l.Amount, &l.AvailDelta, &l.FrozenDelta,
+			&l.Reason, &l.Ref, &at)
+		l.At = at.UTC().Format(PgTimestampText)
+		return id, at, l, err
+	}
+
+	if q.Get("format") == "csv" {
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=transfer-%s.csv", member))
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"at", "coin", "kind", "amount", "availDelta", "frozenDelta", "reason", "ref"})
+		for rows.Next() {
+			_, _, l, err := scan()
+			if err != nil {
+				r.Log.Error("wallet journal csv scan", "member", member, "err", err)
+				return
+			}
+			_ = cw.Write([]string{l.At, l.Coin, l.Kind, l.Amount, l.AvailDelta, l.FrozenDelta, l.Reason, l.Ref})
+		}
+		cw.Flush()
+		return
+	}
+
+	lines := []line{}
+	var lastID string
+	var lastAt time.Time
+	for rows.Next() {
+		id, at, l, err := scan()
+		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		l.At = at.UTC().Format(PgTimestampText)
+		if len(lines) == limit {
+			// The extra row exists: mint the next page's cursor from
+			// the last line of THIS page and stop.
+			w.Header().Set(JournalNextCursorHeader,
+				encodeJournalCursor(journalCursor{At: lastAt, ID: lastID}))
+			break
+		}
 		lines = append(lines, l)
+		lastID, lastAt = id, at
 	}
-	if q.Get("format") != "csv" {
-		writeJSON(w, lines)
+	if err := rows.Err(); err != nil {
+		writeErr(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/csv")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=transfer-%s.csv", member))
-	cw := csv.NewWriter(w)
-	_ = cw.Write([]string{"at", "coin", "kind", "amount", "availDelta", "frozenDelta", "reason", "ref"})
-	for _, l := range lines {
-		_ = cw.Write([]string{l.At, l.Coin, l.Kind, l.Amount, l.AvailDelta, l.FrozenDelta, l.Reason, l.Ref})
-	}
-	cw.Flush()
+	writeJSON(w, lines)
 }
 
 // opsSummary is the Wallet Ops page feed: alerts (ceiling/floor),

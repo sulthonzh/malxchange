@@ -7,6 +7,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,16 @@ func clientOpts(cfg config.Kafka) []kgo.Opt {
 		kgo.SeedBrokers(cfg.Seeds...),
 		kgo.ClientID("malxchange"),
 		kgo.RequestTimeoutOverhead(5 * time.Second),
+	}
+	// TLS is off against the in-compose broker (private network, SASL is
+	// the auth boundary) and on for managed Kafka in a split deployment
+	// (audit issue #113). Skip-verify exists for private-CA brokers and
+	// is never the default.
+	if cfg.TLS {
+		opts = append(opts, kgo.DialTLSConfig(&tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: cfg.TLSSkipVerify, //nolint:gosec // operator opt-in via MAL_KAFKA_TLS_SKIP_VERIFY, issue #113
+		}))
 	}
 	// SASL on by default (Redpanda enforces it); empty credentials mean
 	// a plain broker — the in-process test broker (kfake) and any local

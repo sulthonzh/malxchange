@@ -37,11 +37,26 @@ func ApplyFill(ctx context.Context, tx pgx.Tx, f events.TradeFill) error {
 	if err != nil {
 		return err
 	}
-	amount := money.MustParse(f.Amount)
-	turnover := money.MustParse(f.Turnover)
-	buyTurnover := money.MustParse(f.BuyTurnover)
-	buyFee := money.MustParse(f.BuyFee)
-	sellFee := money.MustParse(f.SellFee)
+	amount, err := money.Parse(f.Amount)
+	if err != nil {
+		return fmt.Errorf("fill amount: %w", err)
+	}
+	turnover, err := money.Parse(f.Turnover)
+	if err != nil {
+		return fmt.Errorf("fill turnover: %w", err)
+	}
+	buyTurnover, err := money.Parse(f.BuyTurnover)
+	if err != nil {
+		return fmt.Errorf("fill buy turnover: %w", err)
+	}
+	buyFee, err := money.Parse(f.BuyFee)
+	if err != nil {
+		return fmt.Errorf("fill buy fee: %w", err)
+	}
+	sellFee, err := money.Parse(f.SellFee)
+	if err != nil {
+		return fmt.Errorf("fill sell fee: %w", err)
+	}
 
 	fes := fillEntries(f, base, quote, amount, turnover, buyTurnover, buyFee, sellFee)
 

@@ -163,7 +163,6 @@ lint:
 		echo "admin e2e memberCall paths carry /api — MEMBER_API already ends in it, so the request hits /api/api (docs/agents/review-checklist.md):"; echo "$$hits"; exit 1; fi
 	@hits=$$(grep -n "healthz" deploy/docker-compose.yaml deploy/compose.test.yaml 2>/dev/null | grep -v readyz); if [ -n "$$hits" ]; then \
 		echo "compose healthchecks must probe /readyz, never /healthz — liveness answers OK unconditionally (docs/agents/review-checklist.md):"; echo "$$hits"; exit 1; fi
-	@test -f deploy/.env || sed -e "s/replace-me/$$(openssl rand -hex 16)/g" deploy/env.example > deploy/.env
 	@if ! out=$$(cd deploy && docker compose -f docker-compose.yaml config -q 2>&1 && docker compose -f docker-compose.yaml -f compose.test.yaml config -q 2>&1); then \
 		echo "compose overlay invalid — a broken compose file blocks every make target that boots the stack:"; echo "$$out"; exit 1; fi
 
@@ -187,7 +186,6 @@ lint-guard-test:
 	echo "lint-guard-test: guard rejects both fixed-name forms, accepts both mint forms"
 
 build-images:
-	@test -f deploy/.env || sed -e "s/replace-me/$$(openssl rand -hex 16)/g" deploy/env.example > deploy/.env
 	cd deploy && docker compose -f docker-compose.yaml build
 
 installer-check:

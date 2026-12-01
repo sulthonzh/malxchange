@@ -586,7 +586,7 @@ func TestAdjustmentAuditSurvivesSnapshotFailure(t *testing.T) {
 	auth := s.authStack()
 
 	s.faucet(t, "petra", "USDT", "10")
-	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4183","key":"case-4183","code":%q}`, mustCode(t, fin))
+	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4183","key":"case-4183","code":%q}`, mustCode(t, auth, fin))
 	status, _, raw := auth.post(t, "/api/adjustments", body, finCookie)
 	if status < 500 {
 		t.Fatalf("adjust with failing after-snapshot = %d %s, want 5xx", status, raw)

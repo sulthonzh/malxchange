@@ -20,7 +20,7 @@
         <el-form-item label="Current password">
           <el-input v-model="passwordForm.oldPassword" type="password" autocomplete="current-password" />
         </el-form-item>
-        <SecurityCodeButton action="/uc/password/change/code" @sent="notice('The code was sent to your email.')" />
+        <SecurityCodeButton action="/uc/password/change/code" @sent="notice('The code was sent to your email.')" @failed="onCodeFailed('password', $event)" />
         <el-form-item label="Email code">
           <el-input v-model="passwordForm.code" inputmode="numeric" autocomplete="one-time-code" />
         </el-form-item>
@@ -68,7 +68,7 @@
         <el-form-item label="Phone number">
           <el-input v-model="phoneForm.phone" placeholder="+15551234567" autocomplete="tel" />
         </el-form-item>
-        <SecurityCodeButton action="/uc/phone/code" :code-body="{ phone: phoneForm.phone }" @sent="notice('The code was sent to your phone.')" />
+        <SecurityCodeButton action="/uc/phone/code" :code-body="{ phone: phoneForm.phone }" @sent="notice('The code was sent to your phone.')" @failed="onCodeFailed('phone', $event)" />
         <el-form-item label="Phone code">
           <el-input v-model="phoneForm.code" inputmode="numeric" autocomplete="one-time-code" />
         </el-form-item>
@@ -85,7 +85,7 @@
         <p class="uc-security__hint">
           Bind an authenticator app before your first withdrawal. Withdrawals stay blocked until one is bound.
         </p>
-        <SecurityCodeButton action="/uc/authenticator/code" @sent="notice('The code was sent to your email.')" />
+        <SecurityCodeButton action="/uc/authenticator/code" @sent="notice('The code was sent to your email.')" @failed="onCodeFailed('authenticator', $event)" />
         <el-form :model="totpBegin" label-position="top" @submit.prevent="beginTotp">
           <el-form-item label="Email code">
             <el-input v-model="totpBegin.code" inputmode="numeric" autocomplete="one-time-code" />
@@ -196,6 +196,19 @@ useHead({ title: 'Security' })
 function notice(message: string): void {
   noticeText.value = message
   formError.value = ''
+}
+
+// A code request that failed (audit issue #116): the button emits the
+// server's sentence on 'failed'; route it to the error slot of the
+// form the button belongs to — never the success notice.
+function onCodeFailed(flow: 'password' | 'phone' | 'authenticator', message: string): void {
+  if (flow === 'password') {
+    formError.value = message
+  } else if (flow === 'phone') {
+    phoneError.value = message
+  } else {
+    totpError.value = message
+  }
 }
 
 async function reload(): Promise<void> {

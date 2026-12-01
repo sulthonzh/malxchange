@@ -196,9 +196,6 @@ func (r *Relay) drainBatch(ctx context.Context) (int, error) {
 	// same-key events must publish in enqueue order (consumers rely on
 	// per-key sequencing), so restore it before publishing.
 	sort.Slice(batch, func(i, j int) bool { return batch[i].CreatedAt.Before(batch[j].CreatedAt) })
-	if err != nil {
-		return 0, err
-	}
 	for _, row := range batch {
 		if err := r.publish(ctx, row); err != nil {
 			r.Log.Warn("outbox: publish", "id", row.ID, "err", err)

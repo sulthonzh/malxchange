@@ -28,8 +28,7 @@ type WalletEnv struct {
 	EvmFallbackURL string
 	TronEndpoint   string
 	TronAPIKey     string
-	ChainTLSSkip   bool   // opt-in skip for self-signed node certs ("true"); verification is the default (audit issue #85)
-	TronFundBuffer string // TRX kept on the hot wallet for fee burning
+	ChainTLSSkip   bool // opt-in skip for self-signed node certs ("true"); verification is the default (audit issue #85)
 }
 
 var (

@@ -25,12 +25,16 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/syaikhipin/malxchange/internal/config"
 	"github.com/syaikhipin/malxchange/internal/events"
 	"github.com/syaikhipin/malxchange/internal/kafka"
 	"github.com/syaikhipin/malxchange/internal/migrations"
 	"github.com/syaikhipin/malxchange/internal/money"
 	"github.com/syaikhipin/malxchange/internal/pgmig"
+	"github.com/syaikhipin/malxchange/internal/wallet/chain"
+	"github.com/syaikhipin/malxchange/internal/wallet/keys"
 )
 
 var (
@@ -813,4 +817,239 @@ func TestReconcileCountsPendingWithdrawal(t *testing.T) {
 		t.Fatalf("approved withdrawal must reconcile OK, delta = %s (expected %s, chain %s)",
 			rc.Delta, rc.ExpectedHot, rc.ChainHot)
 	}
+}
+
+// fakeChain is a scripted chain.Watcher for reorg scenarios: blocks
+// are replaced wholesale to simulate a reorg, and TxExists answers
+// from the CURRENT script — exactly what a node would report after
+// the replacement chain wins.
+type fakeBlock struct {
+	deposits []chain.Deposit
+	spends   []chain.Spend
+}
+
+type fakeChain struct {
+	tip    int64
+	blocks map[int64]fakeBlock
+}
+
+func (f *fakeChain) Height(context.Context) (int64, error) { return f.tip, nil }
+
+func (f *fakeChain) ScanBlock(_ context.Context, h int64, watch map[string]string) ([]chain.Deposit, []chain.Spend, error) {
+	b := f.blocks[h]
+	var deps []chain.Deposit
+	for _, d := range b.deposits {
+		if _, ok := watch[d.Address]; ok {
+			deps = append(deps, d)
+		}
+	}
+	return deps, b.spends, nil
+}
+
+func (f *fakeChain) TxExists(_ context.Context, txid string, height int64) (bool, error) {
+	for _, d := range f.blocks[height].deposits {
+		if d.TxID == txid {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeChain) Depth(context.Context, string) (int64, error) { return 0, nil }
+func (f *fakeChain) Decimals(context.Context, string) (int32, error) {
+	return 8, nil
+}
+
+// setupBTCWatcher arms a BTC CoinWatcher over a fakeChain: the seeded
+// coin gets the standard test xpub and a 1-confirmation threshold so
+// scenarios stay short.
+func setupBTCWatcher(t *testing.T, s *itStack, member string) (Coin, *CoinWatcher, *fakeChain, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	seed, err := keys.Seed("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, err := keys.DeriveAccount(seed, "btc", keys.MainNet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xpub, err := acct.XPub()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE coins SET xpub = $1, confirmations = 1 WHERE name = 'BTC'`, xpub); err != nil {
+		t.Fatal(err)
+	}
+	coin, err := GetCoin(ctx, s.pool, "BTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := keys.ImportXPub("btc", WatchNet(coin), xpub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.produce(events.TopicMemberRegister, "m-"+member, events.MemberRegistered{MemberID: member})
+	s.drain(t)
+	depAddr, err := AddressFor(ctx, s.pool, watch, "BTC", member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hotAddr, err := watch.HotAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeChain{blocks: map[int64]fakeBlock{}}
+	cw, err := NewCoinWatcher(ctx, s.pool, coin, fc, s.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return coin, cw, fc, hotAddr, depAddr
+}
+
+func tick(t *testing.T, cw *CoinWatcher) {
+	t.Helper()
+	if err := cw.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReorgRepairsUtxoIndex is the audit #82 regression: a reorg that
+// evicts a spending transaction must return the spend index to its
+// pre-spend state (the spent output spendable again, the ghost output
+// the spending tx created gone), and reconciliation — its chain side
+// taken from the node, not the index — stays OK.
+func TestReorgRepairsUtxoIndex(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	coin, cw, fc, hotAddr, depAddr := setupBTCWatcher(t, s, "judy")
+
+	// Block 1: a 5 BTC deposit lands and credits (conf = 1).
+	fc.blocks[1] = fakeBlock{deposits: []chain.Deposit{
+		{TxID: "txdep", Vout: 0, Address: depAddr, Amount: decimal.NewFromInt(5), Height: 1},
+	}}
+	fc.tip = 1
+	tick(t, cw)
+	avail, _ := s.balance(t, "judy", "BTC")
+	s.mustEqual(t, "judy BTC after credit", avail, "5")
+
+	// Blocks 2-4 empty; block 5 sweeps the deposit output to the hot
+	// address.
+	for h := int64(2); h <= 4; h++ {
+		fc.blocks[h] = fakeBlock{}
+	}
+	fc.blocks[5] = fakeBlock{
+		spends:   []chain.Spend{{TxID: "txdep", Vout: 0, SpentBy: "txsweep"}},
+		deposits: []chain.Deposit{{TxID: "txsweep", Vout: 0, Address: hotAddr, Amount: decimal.NewFromInt(5), Height: 5}},
+	}
+	fc.tip = 5
+	tick(t, cw)
+	if rows, err := AddressUtxos(ctx, s.pool, "BTC", depAddr); err != nil || len(rows) != 0 {
+		t.Fatalf("after sweep: deposit utxos = %v, %v; want none (spent)", rows, err)
+	}
+
+	// Reorg: block 5 is replaced by an empty block; the tip regresses.
+	fc.blocks[5] = fakeBlock{}
+	fc.tip = 4
+	tick(t, cw)
+
+	// The index is back to the pre-spend state.
+	rows, err := AddressUtxos(ctx, s.pool, "BTC", depAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].TxID != "txdep" {
+		t.Fatalf("after reorg: deposit utxos = %+v; want the pre-spend output back", rows)
+	}
+	var ghosts int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM utxos WHERE coin='BTC' AND txid='txsweep'`).Scan(&ghosts); err != nil {
+		t.Fatal(err)
+	}
+	if ghosts != 0 {
+		t.Fatalf("ghost utxo from the evicted sweep survived (%d rows)", ghosts)
+	}
+
+	// Reconciliation stays OK with the chain side read from the node
+	// (the surviving chain holds nothing at the hot address).
+	oldHot := HotBalanceQuery
+	defer func() { HotBalanceQuery = oldHot }()
+	HotBalanceQuery = func(context.Context, Coin) (string, bool) { return "0", true }
+	rc, err := ReconcileCoin(ctx, s.pool, coin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rc.OK {
+		t.Fatalf("reconciliation after reorg repair not OK: delta %s (expected %s, chain %s, unswept %s)",
+			rc.Delta, rc.ExpectedHot, rc.ChainHot, rc.Unswept)
+	}
+
+	// Phase 2 (un-spend branch): the same output is spent again high
+	// above the rewind floor — the repair must un-mark it, not delete
+	// and re-derive it.
+	for h := int64(5); h <= 120; h++ {
+		fc.blocks[h] = fakeBlock{}
+	}
+	fc.blocks[121] = fakeBlock{spends: []chain.Spend{{TxID: "txdep", Vout: 0, SpentBy: "txsweep2"}}}
+	fc.tip = 121
+	tick(t, cw)
+	if rows, err := AddressUtxos(ctx, s.pool, "BTC", depAddr); err != nil || len(rows) != 0 {
+		t.Fatalf("after second spend: deposit utxos = %v, %v; want none", rows, err)
+	}
+	fc.blocks[121] = fakeBlock{}
+	fc.tip = 120
+	tick(t, cw)
+	rows, err = AddressUtxos(ctx, s.pool, "BTC", depAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].TxID != "txdep" {
+		t.Fatalf("after deep reorg: deposit utxos = %+v; want the spent output un-marked", rows)
+	}
+}
+
+// TestDeepReorgBelowOldWindowFilesIncident is the audit #110
+// regression: a credited deposit evicted by a reorg whose depth
+// exceeds the old 2×confirmations verification window must still be
+// re-verified and file its ADR-0008 incident (never a clawback).
+func TestDeepReorgBelowOldWindowFilesIncident(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	_, cw, fc, _, depAddr := setupBTCWatcher(t, s, "kyle")
+
+	fc.blocks[1] = fakeBlock{}
+	fc.blocks[2] = fakeBlock{}
+	fc.blocks[3] = fakeBlock{deposits: []chain.Deposit{
+		{TxID: "txdeep", Vout: 0, Address: depAddr, Amount: decimal.NewFromInt(5), Height: 3},
+	}}
+	for h := int64(4); h <= 8; h++ {
+		fc.blocks[h] = fakeBlock{}
+	}
+	fc.tip = 8
+	tick(t, cw)
+	avail, _ := s.balance(t, "kyle", "BTC")
+	s.mustEqual(t, "kyle BTC after credit", avail, "5")
+
+	// Reorg: the deposit's block is replaced and the tip regresses by
+	// one — the eviction sits far below the old 2×1-block window.
+	fc.blocks[3] = fakeBlock{}
+	fc.tip = 7
+	tick(t, cw)
+
+	var status string
+	if err := s.pool.QueryRow(ctx, `SELECT status FROM deposits WHERE coin='BTC' AND txid='txdeep'`).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "invalidated" {
+		t.Fatalf("deposit status = %s, want invalidated", status)
+	}
+	var incidents int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM incidents WHERE coin='BTC' AND kind='reorg_invalidated_deposit'`).Scan(&incidents); err != nil {
+		t.Fatal(err)
+	}
+	if incidents != 1 {
+		t.Fatalf("incidents = %d, want 1 (ADR-0008 adjudication)", incidents)
+	}
+	// No automatic clawback: the credited balance is untouched.
+	avail, _ = s.balance(t, "kyle", "BTC")
+	s.mustEqual(t, "kyle BTC after invalidation (no clawback)", avail, "5")
 }

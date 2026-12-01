@@ -102,7 +102,6 @@ env_add MAL_BTCD_RPCUSER            malxchange
 env_add MAL_BTCD_RPCPASSWORD        "$(gen)"
 env_add MAL_LTCD_RPCUSER            malxchange
 env_add MAL_LTCD_RPCPASSWORD        "$(gen)"
-env_add MAL_PEPPER                  "$(gen)"
 env_add MAL_HOT_KEYSTORE_PASSPHRASE "$(gen)"
 env_add MAL_BACKUP_DIR              "${DEPLOY_DIR}/backups"
 env_add MAL_BACKUP_KEEP             14
@@ -113,7 +112,7 @@ if [ ! -f "${CRED_FILE}" ]; then
     {
         echo "# malxchange credentials — generated $(date -u +%FT%TZ) by install.sh"
         echo "# Keep this file secret. Re-running the installer does NOT rotate these."
-        grep -E '^(MAL_PG_SUPERUSER|MAL_PG_SUPERUSER_PASSWORD|MAL_PG_PASSWORD_|MAL_KAFKA_USER|MAL_KAFKA_PASSWORD|MAL_BTCD_RPC|MAL_LTCD_RPC|MAL_PEPPER|MAL_HOT_KEYSTORE_PASSPHRASE)' "${ENV_FILE}"
+        grep -E '^(MAL_PG_SUPERUSER|MAL_PG_SUPERUSER_PASSWORD|MAL_PG_PASSWORD_|MAL_KAFKA_USER|MAL_KAFKA_PASSWORD|MAL_BTCD_RPC|MAL_LTCD_RPC|MAL_HOT_KEYSTORE_PASSPHRASE)' "${ENV_FILE}"
     } >"${CRED_FILE}"
     chmod 600 "${CRED_FILE}"
 fi

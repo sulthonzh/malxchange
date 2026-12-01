@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -70,7 +69,3 @@ func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl
 	cl.MarkCommitRecords(recs...)
 	return cl.CommitMarkedOffsets(ctx)
 }
-
-// jsonUnmarshal is json.Unmarshal (kept for symmetry with the exchange
-// consumer's decode errors).
-func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }

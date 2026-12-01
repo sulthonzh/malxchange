@@ -562,11 +562,6 @@ func driveSweep(ctx context.Context, db Pool, s *Senders, coin Coin, id, address
 		if err != nil {
 			return failSweep(ctx, db, id, from, err)
 		}
-		if from == SSigned || from == SPending {
-			// amount includes the whole balance; rebuild the output to
-			// balance-minus-fee is handled inside BuildSign via change
-			_ = built
-		}
 		txid, err := rpc.Broadcast(ctx, built.RawHex)
 		if err != nil {
 			return failSweep(ctx, db, id, from, err)
@@ -634,7 +629,6 @@ func driveSweep(ctx context.Context, db Pool, s *Senders, coin Coin, id, address
 					return failSweep(ctx, db, id, from, err)
 				}
 			}
-			_ = fundingTxid
 			if err := MarkSweepFunding(ctx, db, id, fundingTxid); err != nil {
 				return err
 			}

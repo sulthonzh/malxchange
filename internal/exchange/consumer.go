@@ -57,7 +57,6 @@ func applyFetches(ctx context.Context, e *Engine, cl *kgo.Client, fetches kgo.Fe
 
 	// ONE transaction: inbox rows (dedupe), submission validation, the
 	// fold through the books, order/fill rows, outbox events.
-	e.Log.Info("APPLYDEBUG begin tx", "batch", len(batch), "recs", len(recs))
 	err := pgx.BeginFunc(ctx, e.Pool, func(tx pgx.Tx) error {
 		fresh, err := recordDeduped(ctx, tx, batch)
 		if err != nil {

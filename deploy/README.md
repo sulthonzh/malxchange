@@ -120,17 +120,53 @@ the pool behind it.
 
 ## Installer (production, single host)
 
-    sudo install/install.sh --domain exchange.example.com [--without-chains]
+    sudo install/install.sh --domain exchange.example.com [--with-chains]
 
 Preflight (docker, compose, disk, ports 80/443) → generate/preserve
 `.env` secrets (root-only copy under `/root/malxchange/credentials.txt`)
-→ `docker compose up -d --wait` → per-service verification → summary.
-Business bootstrap (first Employee, seed Coins/Markets) is appended by
-slices #21/#22/#25 as their tables land; today the phase verifies health.
+→ `docker compose up -d --wait` → business bootstrap → per-service
+verification → summary. The bootstrap phase creates the first Employee:
+the installer generates a one-time password, hands it to the admin-api
+internal RPC (refused forever once any Employee exists), and records it
+in the root-only credentials file — first login forces a password
+change and authenticator enrollment (ADR-0012). Coins and Markets are
+not seeded by SQL; the bootstrapped Employee creates them through the
+admin surface's config editors.
 
 The Redpanda Console is bound to `127.0.0.1:8090` only — reach it over
-SSH, never through Caddy. btcd/ltcd (chains profile, default on) need
-~100GB+ of disk; `--without-chains` installs without them.
+SSH, never through Caddy. btcd/ltcd are off by default; `--with-chains`
+adds them (the `chains` compose profile) syncing simnet, and a mainnet
+opt-in (`MAL_CHAIN_NET=mainnet` + `MAL_WALLET_NET=mainnet`) wants
+100GB+ of disk, which the preflight then requires.
+
+## Backups
+
+The `pg-backup` sidecar takes a full `pg_dump -Fc` nightly at 03:00
+UTC into `MAL_BACKUP_DIR` (default `deploy/backups`), keeping
+`MAL_BACKUP_KEEP` (14). Dumps contain KYC document images and
+authenticator secrets, so the shipped defaults are the floor, not the
+goal (issue #91):
+
+- **Encryption at rest** — set `MAL_BACKUP_AGE_RECIPIENT` (an age
+  public key) and dumps are stored as `*.dump.age`; or set
+  `MAL_BACKUP_ENCRYPT_PASSPHRASE` for the openssl fallback (`*.enc`).
+  Requested-but-unavailable encryption fails the run and alerts; it
+  never silently writes a plain dump.
+- **Off-host copy** — `MAL_BACKUP_OFFHOST_CMD` runs after each dump
+  with the dump path as `$1`, e.g.
+  `rclone copy "$1" s3:mybucket/malxchange-backups`. Until this is
+  set, backups share the host's fate.
+- **Failure alerting** — `MAL_BACKUP_ALERT_WEBHOOK` receives a JSON
+  `{"text": …}` POST on any failure (dump, encryption, off-host
+  copy). The sidecar's healthcheck also turns unhealthy when no dump
+  newer than 26h exists.
+- **Restore rehearsal** — `make restore-check` restores the newest
+  dump into a throwaway Postgres, asserts all five service schemas
+  exist, and runs the Ledger fold check (Ledger balances == Journal
+  fold, the `wallet.VerifyFold` invariant). Run it after changing any
+  backup setting and on a schedule; a manual restore is the same
+  shape: decrypt if needed, `pg_restore` into the target database,
+  then verify the fold through the admin reconcile surface.
 
 ### Locked-out super-admin (break-glass)
 

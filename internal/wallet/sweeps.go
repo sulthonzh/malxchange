@@ -97,15 +97,17 @@ func moveSweep(ctx context.Context, db Pool, id, from, to, setSQL string, args .
 }
 
 // MarkSweepFunding records the fee pre-fund transaction of a token
-// sweep (ERC-20 gas / TRON TRX).
+// sweep (ERC-20 gas / TRON TRX). All txid marks in this file use
+// COALESCE(NULLIF(...)): an empty txid never wipes a recorded one
+// (audit #83).
 func MarkSweepFunding(ctx context.Context, db Pool, id, fundingTxid string) error {
-	return moveSweep(ctx, db, id, SPending, SFunding, ", funding_txid = NULLIF($4,'')", fundingTxid)
+	return moveSweep(ctx, db, id, SPending, SFunding, ", funding_txid = COALESCE(NULLIF($4,''), funding_txid)", fundingTxid)
 }
 
 // MarkSweepSigned/Broadcast/Confirmed/Failed advance the machine.
 
 func MarkSweepBroadcast(ctx context.Context, db Pool, id, txid string) error {
-	return moveSweep(ctx, db, id, SSigned, SBroadcast, ", txid = NULLIF($4,'')", txid)
+	return moveSweep(ctx, db, id, SSigned, SBroadcast, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func MarkSweepConfirmed(ctx context.Context, db Pool, id string) error {
@@ -132,7 +134,7 @@ func LastSweepAt(ctx context.Context, db DB, coin string) (time.Time, error) {
 // MarkSweepSigned records the signed consolidation tx (from pending
 // for UTXO/native sweeps, from funding once token fees are pre-funded).
 func MarkSweepSigned(ctx context.Context, db Pool, id, from, txid string, fee decimal.Decimal) error {
-	return moveSweep(ctx, db, id, from, SSigned, ", txid = NULLIF($4,''), fee = $5", txid, fee.String())
+	return moveSweep(ctx, db, id, from, SSigned, ", txid = COALESCE(NULLIF($4,''), txid), fee = $5", txid, fee.String())
 }
 
 // ListSweeps filters sweep records for the admin surface.
@@ -236,11 +238,11 @@ func moveHotTransfer(ctx context.Context, db Pool, id, from, to, setSQL string, 
 }
 
 func MarkHotTransferSigned(ctx context.Context, db Pool, id, txid string) error {
-	return moveHotTransfer(ctx, db, id, HPending, HSigned, ", txid = NULLIF($4,'')", txid)
+	return moveHotTransfer(ctx, db, id, HPending, HSigned, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func MarkHotTransferBroadcast(ctx context.Context, db Pool, id, txid string) error {
-	return moveHotTransfer(ctx, db, id, HSigned, HBroadcast, ", txid = NULLIF($4,'')", txid)
+	return moveHotTransfer(ctx, db, id, HSigned, HBroadcast, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func MarkHotTransferConfirmed(ctx context.Context, db Pool, id string) error {

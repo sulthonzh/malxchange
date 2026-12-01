@@ -282,6 +282,11 @@ func (h *Hub) ingestFill(env events.Envelope, f events.TradeFill) {
 		}
 	}
 
+	// Self-trades are ALLOWED (ADR-0014): when both sides are the same
+	// Member the member receives BOTH personal fills — their buy and
+	// their sell are distinct orders with distinct fees, and dropping
+	// the sell side (the pre-#106 behaviour) left the member's own
+	// feed silently missing a fill their Journal carries.
 	if f.BuyMemberID != "" {
 		h.fanoutOrders(f.BuyMemberID, wsOwnFill{
 			Market: f.Market, Seq: f.Seq, OrderID: f.BuyOrderID, Side: "buy",
@@ -290,7 +295,7 @@ func (h *Hub) ingestFill(env events.Envelope, f events.TradeFill) {
 			Fee:      f.BuyFee,      // charged in the base Coin
 		})
 	}
-	if f.SellMemberID != "" && f.SellMemberID != f.BuyMemberID {
+	if f.SellMemberID != "" {
 		h.fanoutOrders(f.SellMemberID, wsOwnFill{
 			Market: f.Market, Seq: f.Seq, OrderID: f.SellOrderID, Side: "sell",
 			Price: f.Price, Amount: f.Amount,

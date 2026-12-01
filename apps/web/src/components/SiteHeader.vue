@@ -83,6 +83,13 @@ const session = useSession()
 const { apiFetch } = useApi()
 const drawerOpen = ref(false)
 
+// After a reload the token cookie survives but the member summary
+// does not (audit issue #115): restore it once so the header shows
+// the member's email instead of the generic fallback.
+onMounted(() => {
+  void session.restoreMember()
+})
+
 // Revoking the session server-side first, then dropping the client
 // state: a failed revoke still leaves the browser signed out.
 async function logout(): Promise<void> {

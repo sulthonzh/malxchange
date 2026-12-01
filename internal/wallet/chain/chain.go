@@ -51,8 +51,13 @@ type Watcher interface {
 	// TxExists reports whether txid is embedded in the block at height
 	// under the CURRENT chain (false after a reorg evicted it).
 	TxExists(ctx context.Context, txid string, height int64) (bool, error)
-	// Depth is the confirmation depth of a known transaction (tip -
-	// inclusion_height + 1); -1 when the chain no longer knows it.
+	// Depth is the confirmation depth of a transaction (tip -
+	// inclusion_height + 1). The contract callers rely on (audit
+	// #111): depth 0 means the chain KNOWS the tx but it is not yet
+	// confirmed (mempool/pending); -1 means the chain definitively no
+	// longer knows it (evicted by a reorg or never landed); a non-nil
+	// error means depth could not be determined (RPC failure) and
+	// must never be read as an eviction.
 	Depth(ctx context.Context, txid string) (int64, error)
 	// Decimals returns the on-chain dp for the native coin (contract
 	// empty) or the token at contract — the scale check of spec #22.

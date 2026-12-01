@@ -3,9 +3,20 @@
 # placeholders; the Redpanda Console is deliberately NOT proxied here —
 # it stays bound to the host loopback only (docker compose ps shows the
 # published port; tunnel in with SSH when you need it).
+#
+# TLS is ACME by default (issue #90): Caddy obtains and renews real
+# certificates for both domains automatically — the domains must
+# resolve to this host and ports 80/443 must be reachable for the
+# challenges. The internal CA survives only in Caddyfile.demo, mounted
+# by the explicit compose.demo.yaml overlay for local/demo use.
+
+{
+	# ACME account email (expiry/recovery notices); empty is allowed —
+	# Caddy then registers an account without one.
+	email {$MAL_ACME_EMAIL}
+}
 
 https://{$MAL_DOMAIN} {
-	tls internal
 	encode zstd gzip
 
 	# member REST API (issue #24 defines the public paths)
@@ -23,7 +34,6 @@ https://{$MAL_DOMAIN} {
 }
 
 https://{$MAL_ADMIN_DOMAIN} {
-	tls internal
 	encode zstd gzip
 
 	# admin REST (spec #25): the admin-api backend, same-origin with

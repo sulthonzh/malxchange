@@ -107,11 +107,6 @@ export interface PlaceOrderResponse {
   orderId: string
 }
 
-/** The api Market name (BTC/USDT) from a base and quote Coin. */
-export function marketName(base: string, quote: string): string {
-  return `${base.toUpperCase()}/${quote.toUpperCase()}`
-}
-
 /**
  * Resolves the /exchange/:pair route value against the market list.
  * ADR-0003 waiver — the route keeps the legacy URL vocabulary

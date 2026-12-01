@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,14 @@ type fundsStack struct {
 }
 
 func newFundsStack(t *testing.T) *fundsStack {
+	t.Helper()
+	return newFundsStackWrapped(t, nil)
+}
+
+// newFundsStackWrapped lets a test interpose on the wallet server —
+// the snapshot-failure audit test (issue #105) fails one accounts read
+// through it. wrap == nil serves the wallet root untouched.
+func newFundsStackWrapped(t *testing.T, wrap func(http.Handler) http.Handler) *fundsStack {
 	t.Helper()
 	ctx := context.Background()
 
@@ -104,7 +113,11 @@ func newFundsStack(t *testing.T) *fundsStack {
 	wallet.RegisterRPC(walRPC, &wallet.RPC{DB: walPool, Log: nil})
 	walRoot := http.NewServeMux()
 	walRoot.Handle("/internal/", http.StripPrefix("/internal", walRPC))
-	walSrv := httptest.NewServer(walRoot)
+	var walHandler http.Handler = walRoot
+	if wrap != nil {
+		walHandler = wrap(walRoot)
+	}
+	walSrv := httptest.NewServer(walHandler)
 	t.Cleanup(walSrv.Close)
 
 	// Test-tuned env, as admin_it_test.go's newStack; the wallet leg
@@ -546,4 +559,48 @@ func TestManualAdjustmentJourney(t *testing.T) {
 func mustCode(t *testing.T, s *itStack, p provisioned) string {
 	t.Helper()
 	return s.freshCode(t, p)
+}
+
+// TestAdjustmentAuditSurvivesSnapshotFailure is the audit issue #105
+// acceptance: the wallet adjustment COMMITS, then the after-snapshot
+// read fails and the handler answers 5xx — the audit row must exist
+// anyway (entry.Force, pinned at commit time). On main the middleware
+// dropped the row of a movement that had already happened.
+func TestAdjustmentAuditSurvivesSnapshotFailure(t *testing.T) {
+	var accountsReads atomic.Int32
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The handler reads accounts twice: before (read 1, must
+			// succeed) and after the committed adjustment (read 2,
+			// forced to fail here).
+			if strings.HasPrefix(r.URL.Path, "/internal/accounts/") &&
+				accountsReads.Add(1) == 2 {
+				http.Error(w, "snapshot boom", http.StatusInternalServerError)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	s := newFundsStackWrapped(t, wrap)
+	_, fin, _, _, finCookie, _ := fundsActors(t, s)
+	auth := s.authStack()
+
+	s.faucet(t, "petra", "USDT", "10")
+	body := fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4183","key":"case-4183","code":%q}`, mustCode(t, fin))
+	status, _, raw := auth.post(t, "/api/adjustments", body, finCookie)
+	if status < 500 {
+		t.Fatalf("adjust with failing after-snapshot = %d %s, want 5xx", status, raw)
+	}
+
+	// The movement committed despite the 5xx…
+	s.fundsAvailable(t, "petra", "USDT", "100")
+
+	// …and its audit row exists, carrying the before snapshot.
+	rows := auth.auditRows(t, PermAdjustBalance)
+	if len(rows) != 1 {
+		t.Fatalf("want 1 %s row for the committed adjustment, got %d", PermAdjustBalance, len(rows))
+	}
+	if rows[0].Target != "petra" || len(rows[0].Before) == 0 {
+		t.Fatalf("audit row target=%q before=%s", rows[0].Target, rows[0].Before)
+	}
 }

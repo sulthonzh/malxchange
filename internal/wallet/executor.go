@@ -107,11 +107,27 @@ func execWithdrawals(ctx context.Context, db Pool, s *Senders, log *slog.Logger)
 		return err
 	}
 	for _, w := range stuck {
-		coin, _ := GetCoin(ctx, db, w.Coin)
+		coin, err := GetCoin(ctx, db, w.Coin)
+		if err != nil {
+			// Without the Coin we cannot even pick a chain family;
+			// leave the row signed for the next pass (audit #83: this
+			// error used to be discarded and the zero Coin fell
+			// through to the destructive path below).
+			log.Error("withdrawal recovery: coin lookup failed", "id", w.ID, "coin", w.Coin, "err", err)
+			continue
+		}
 		txid, err := signAndBroadcast(ctx, db, s, coin, w.Address, w.Net)
 		if err != nil {
-			_ = MarkWithdrawalBroadcast(ctx, db, w.ID, "") // force error path below
-			_ = failFrom(ctx, db, "withdrawals", w.ID, WSigned, truncErr(err))
+			// Fail from the row's ACTUAL state (signed). The old code
+			// first forced a signed→broadcast mark with an empty txid
+			// — wiping the recorded txid — and then tried to fail a
+			// 'signed' row that no longer existed: the withdrawal
+			// stayed in broadcast with no txid, unconfirmable forever
+			// (audit #83). The recorded txid is never touched here.
+			if ferr := MarkWithdrawalFailedFrom(ctx, db, w.ID, WSigned, truncErr(err)); ferr != nil {
+				log.Error("withdrawal recovery: fail mark failed", "id", w.ID, "err", ferr)
+			}
+			log.Error("withdrawal re-broadcast failed", "id", w.ID, "err", err)
 			continue
 		}
 		_ = MarkWithdrawalBroadcast(ctx, db, w.ID, txid)
@@ -128,6 +144,8 @@ func execWithdrawals(ctx context.Context, db Pool, s *Senders, log *slog.Logger)
 		}
 		if err := confirmTx(ctx, db, s, coin, w.TxID, func() error {
 			return MarkWithdrawalConfirmed(ctx, db, w.ID)
+		}, func(detail string) error {
+			return MarkWithdrawalFailedFrom(ctx, db, w.ID, WBroadcast, detail)
 		}); err != nil {
 			log.Error("withdrawal confirm failed", "id", w.ID, "err", err)
 		}
@@ -233,8 +251,13 @@ func signAndBroadcast(ctx context.Context, db Pool, s *Senders, coin Coin, addre
 var ErrUnknownFamily = errors.New("unknown chain family")
 
 // confirmTx checks the tx depth against the Coin's confirmation count
-// and marks confirmed; an evicted tx (-1) fails the record.
-func confirmTx(ctx context.Context, db Pool, s *Senders, coin Coin, txid string, mark func() error) error {
+// and marks confirmed; a definitively evicted tx (depth -1, see the
+// chain.Watcher Depth contract) files an incident AND fails the record
+// through the caller's markFailed, so refund/retry become reachable
+// (audit #84 — previously the incident was the only outcome and the
+// record sat in broadcast forever). A depth error is not an eviction:
+// it propagates and the next pass retries.
+func confirmTx(ctx context.Context, db Pool, s *Senders, coin Coin, txid string, mark func() error, markFailed func(detail string) error) error {
 	if txid == "" {
 		return errors.New("no txid to confirm")
 	}
@@ -246,7 +269,10 @@ func confirmTx(ctx context.Context, db Pool, s *Senders, coin Coin, txid string,
 	case depth >= int64(coin.Confirmations):
 		return mark()
 	case depth < 0:
-		return failEvicted(ctx, db, coin, txid)
+		if err := failEvicted(ctx, db, coin, txid); err != nil {
+			return err
+		}
+		return markFailed(fmt.Sprintf("broadcast tx %s evicted by reorg after broadcast", txid))
 	}
 	return nil // still waiting
 }
@@ -274,20 +300,15 @@ func (s *Senders) depthFor(ctx context.Context, coin Coin, txid string) (int64, 
 }
 
 // failEvicted records a chain eviction (reorg after broadcast) as a
-// chain_error incident — the funds are stuck chain-side; manual
-// adjudication via Wallet Ops.
+// chain_error incident for Wallet Ops adjudication. The record itself
+// is failed by confirmTx's markFailed alongside this incident
+// (audit #84), so the Member's debit is resolvable via retry/refund
+// instead of manual SQL.
 func failEvicted(ctx context.Context, db Pool, coin Coin, txid string) error {
 	_, err := db.Exec(ctx, `
 		INSERT INTO incidents (id, coin, kind, detail)
 		VALUES (gen_random_uuid(), $1, 'chain_error', $2)`,
 		coin.Name, fmt.Sprintf("broadcast tx %s evicted by reorg after broadcast — adjudicate manually", txid))
-	return err
-}
-
-func failFrom(ctx context.Context, db Pool, table, id, from, detail string) error {
-	_, err := db.Exec(ctx, fmt.Sprintf(
-		`UPDATE %s SET state='failed', error=$3, updated_at=now() WHERE id=$1 AND state=$2`, table),
-		id, from, detail)
 	return err
 }
 
@@ -361,6 +382,8 @@ func execHotTransfers(ctx context.Context, db Pool, s *Senders, log *slog.Logger
 		}
 		if err := confirmTx(ctx, db, s, coin, b.txid, func() error {
 			return MarkHotTransferConfirmed(ctx, db, b.id)
+		}, func(detail string) error {
+			return MarkHotTransferFailed(ctx, db, b.id, HBroadcast, detail)
 		}); err != nil {
 			log.Error("hot transfer confirm failed", "id", b.id, "err", err)
 		}
@@ -514,6 +537,8 @@ func resumeSweeps(ctx context.Context, db Pool, s *Senders, log *slog.Logger) er
 		case SBroadcast:
 			if err := confirmTx(ctx, db, s, coin, x.txid, func() error {
 				return MarkSweepConfirmed(ctx, db, x.id)
+			}, func(detail string) error {
+				return MarkSweepFailed(ctx, db, x.id, SBroadcast, detail)
 			}); err != nil {
 				log.Error("sweep confirm failed", "id", x.id, "err", err)
 			}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -164,7 +165,21 @@ func watcherFactory(ctx context.Context, db *pgxpool.Pool, s *Senders, log *slog
 		default:
 			return nil, fmt.Errorf("%w: %s", ErrUnknownFamily, c.Family)
 		}
-		return NewCoinWatcher(ctx, db, c, w, log)
+		cw, err := NewCoinWatcher(ctx, db, c, w, log)
+		if err != nil {
+			return nil, err
+		}
+		// Operator override for the reorg re-verification window
+		// (audit #110); invalid or non-positive values keep the
+		// watcher's default.
+		if v := os.Getenv("MAL_WALLET_REORG_VERIFY_DEPTH"); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				cw.VerifyDepth = n
+			} else {
+				log.Warn("ignoring invalid MAL_WALLET_REORG_VERIFY_DEPTH", "value", v)
+			}
+		}
+		return cw, nil
 	}
 }
 
@@ -220,13 +235,19 @@ func wireReconciliation(db *pgxpool.Pool, s *Senders, hotAddrs map[string]string
 			if !ok {
 				return "", false
 			}
-			var sum string
-			if err := db.QueryRow(ctx, `
-				SELECT COALESCE(SUM(amount),0)::text FROM utxos WHERE coin=$1 AND address=$2 AND NOT spent`,
-				c.Name, hot).Scan(&sum); err != nil {
+			// The chain side comes from the NODE's UTXO set, never
+			// from our own spend index — summing the index here made
+			// reconciliation audit the index against itself, blind to
+			// exactly the corruption it exists to catch (audit #82).
+			rpc, ok := s.UTXO[c.Family]
+			if !ok || rpc == nil {
 				return "", false
 			}
-			return sum, true
+			b, err := rpc.HotBalance(ctx, hot)
+			if err != nil {
+				return "", false
+			}
+			return b.String(), true
 		case chain.EVM:
 			if s.EVM == nil {
 				return "", false

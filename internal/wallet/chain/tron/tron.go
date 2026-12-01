@@ -31,7 +31,9 @@ import (
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/core"
 	"github.com/shopspring/decimal"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -187,12 +189,15 @@ func (c *Client) TxExists(ctx context.Context, txid string, height int64) (bool,
 	return false, nil
 }
 
-// Depth is tip - inclusion_height + 1, scanning at most depthWindow
-// blocks back from the tip; -1 when the tx is not found in the window.
+// Depth is tip - inclusion_height + 1 (see the chain.Watcher
+// contract): 0 while the tx is known but unmined, -1 only when the
+// node definitively does not know it, and an error when the node
+// cannot answer. Audit #111: a fresh broadcast not yet in a block
+// used to scan as -1 and file a false eviction incident.
 func (c *Client) Depth(ctx context.Context, txid string) (int64, error) {
 	tip, err := c.Height(ctx)
 	if err != nil {
-		return -1, err
+		return 0, err
 	}
 	low := tip - depthWindow
 	if low < 0 {
@@ -201,13 +206,31 @@ func (c *Client) Depth(ctx context.Context, txid string) (int64, error) {
 	for h := tip; h >= low; h-- {
 		ok, err := c.TxExists(ctx, txid, h)
 		if err != nil {
-			return -1, err
+			return 0, err
 		}
 		if ok {
 			return tip - h + 1, nil
 		}
 	}
+	// Not in the scanned window: ask the node about the tx directly.
+	// Known-but-unmined (a fresh broadcast) is depth 0, never an
+	// eviction; mined below the window resolves via its block number.
+	if info, err := c.g.GetTransactionInfoByIDCtx(ctx, txid); err == nil && info != nil && info.BlockNumber > 0 {
+		return tip - info.BlockNumber + 1, nil
+	}
+	if _, err := c.g.GetTransactionByIDCtx(ctx, txid); err == nil {
+		return 0, nil
+	} else if !txNotFoundErr(err) {
+		return 0, err
+	}
 	return -1, nil
+}
+
+// txNotFoundErr reports whether a gotron lookup error means the node
+// does not know the tx (an empty answer surfaces as the SDK's
+// "transaction info not found"; a gRPC node answers codes.NotFound).
+func txNotFoundErr(err error) bool {
+	return status.Code(err) == codes.NotFound || strings.Contains(err.Error(), "not found")
 }
 
 // Decimals returns the on-chain dp of the native coin (contract empty:

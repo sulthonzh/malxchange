@@ -60,13 +60,39 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// Pre-fold duplicate guard (audit #107): one indexed SELECT for
+	// every placement ID in the batch. A placement naming an Order that
+	// already exists — e.g. api retried with a fresh envelope after the
+	// original filled — used to fold a second time: insertOrder's
+	// ON CONFLICT DO NOTHING hid the row, then setOrderStatus errored
+	// "order not open" and the batch rolled back into a permanent
+	// crash loop. Reject duplicates explicitly instead.
+	existing, err := existingOrderIDs(ctx, tx, cmds)
+	if err != nil {
+		return err
+	}
+
 	{
 		for _, market := range orderedMarkets {
 			bucket := takeCommands(cmds, market)
 			cfg, ok := e.cfgs[market]
 			book := e.books[market]
-			if !ok || book == nil {
-				continue // unknown market: recorded in inbox by the caller, never reprocessed
+			if !ok {
+				// Unknown Market: answer every command with an explicit
+				// rejection (audit #107) instead of silently recording
+				// it in the inbox and never processing it.
+				for _, pc := range bucket {
+					if err := enqueueRejected(ctx, tx, e.OB, events.CancelRejected{
+						Market: market, OrderID: pc.orderID, Member: pc.member,
+						Reason: "unknown market",
+					}); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if book == nil {
+				continue // known Market, book not recovered yet
 			}
 
 			var valid []engine.Command
@@ -84,10 +110,15 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 					continue
 				}
 				if pc.cmd.Place != nil {
+					if existing[pc.cmd.Place.ID] {
+						reject(pc, "duplicate order id — an order with this id already exists")
+						continue
+					}
 					if reason := e.validatePlace(ctx, tx, cfg, *pc.cmd.Place); reason != "" {
 						reject(pc, reason)
 						continue
 					}
+					existing[pc.cmd.Place.ID] = true // a twin later in this batch is a duplicate too
 					placedHere[pc.cmd.Place.ID] = true
 				}
 				if pc.cmd.CancelID != "" && !book.Has(pc.cmd.CancelID) && !placedHere[pc.cmd.CancelID] {
@@ -113,6 +144,34 @@ func (e *Engine) applyBatchTx(ctx context.Context, tx pgx.Tx, orderedMarkets []s
 		}
 		return nil
 	}
+}
+
+// existingOrderIDs resolves every placement ID in the batch against
+// the orders table in one indexed SELECT (audit #107's pre-fold pass).
+func existingOrderIDs(ctx context.Context, tx pgx.Tx, cmds []pollCommand) (map[string]bool, error) {
+	var ids []string
+	for _, pc := range cmds {
+		if pc.cmd.Place != nil {
+			ids = append(ids, pc.cmd.Place.ID)
+		}
+	}
+	out := map[string]bool{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id FROM orders WHERE id = ANY($1)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // takeCommands filters cmds to a market, preserving order.

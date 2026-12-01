@@ -8,6 +8,10 @@
 //   - rows stuck in 'publishing' (relay crash) are reclaimed after a timeout
 //   - exhausted retries land in 'failed' (the DLQ surface) for inspection
 //   - published rows are pruned on a schedule
+//   - per-(topic, key) publish order is the enqueue order (the seq
+//     column): an unpublished earlier row — pending in backoff,
+//     publishing, or parked in failed — defers every later row of its
+//     key, so a retry can never invert a key at the broker (audit #80)
 //
 // Delivery is at-least-once; consumers dedupe via internal/inbox.
 package outbox
@@ -172,19 +176,32 @@ type claimed struct {
 	Payload   []byte    `db:"payload"`
 	Attempts  int       `db:"attempts"`
 	CreatedAt time.Time `db:"created_at"`
+	Seq       int64     `db:"seq"`
 }
 
 func (r *Relay) drainBatch(ctx context.Context) (int, error) {
+	// Per-key ordering (audit #80): a row is claimable only when no
+	// earlier row of its (topic, key) is still unpublished — pending
+	// (including one sitting in retry backoff), publishing, or parked
+	// in failed. That check runs inside the claim query, so a backed-off
+	// head row defers its whole key instead of letting later rows pass
+	// it at the broker. seq is the monotonic enqueue order (BIGSERIAL);
+	// created_at cannot be (same-transaction rows share it).
 	rows, err := r.DB.Query(ctx,
 		`UPDATE outbox SET status='publishing', claimed_at=now()
 		 WHERE id IN (
-		     SELECT id FROM outbox
-		     WHERE status='pending' AND next_attempt_at <= now()
-		     ORDER BY created_at
+		     SELECT o.id FROM outbox o
+		     WHERE o.status='pending' AND o.next_attempt_at <= now()
+		       AND NOT EXISTS (
+		           SELECT 1 FROM outbox e
+		           WHERE e.topic = o.topic AND e.key = o.key AND e.seq < o.seq
+		             AND e.status IN ('pending', 'publishing', 'failed')
+		       )
+		     ORDER BY o.seq
 		     LIMIT $1
 		     FOR UPDATE SKIP LOCKED
 		 )
-		 RETURNING id, topic, key, payload, attempts, created_at`, r.BatchSize)
+		 RETURNING id, topic, key, payload, attempts, created_at, seq`, r.BatchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -192,16 +209,36 @@ func (r *Relay) drainBatch(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// UPDATE ... RETURNING does not promise the subquery's ORDER BY, but
-	// same-key events must publish in enqueue order (consumers rely on
-	// per-key sequencing), so restore it before publishing.
-	sort.Slice(batch, func(i, j int) bool { return batch[i].CreatedAt.Before(batch[j].CreatedAt) })
+	// UPDATE ... RETURNING does not promise the subquery's ORDER BY, so
+	// restore the total enqueue order before publishing. seq has no
+	// ties, so the sort is deterministic.
+	sort.Slice(batch, func(i, j int) bool { return batch[i].Seq < batch[j].Seq })
+	blocked := map[string]bool{} // (topic,key) whose head failed in this batch
 	for _, row := range batch {
+		k := row.Topic + "\x00" + row.Key
+		if blocked[k] {
+			// An earlier same-key row just failed: do not let this one
+			// pass it. Release the claim without counting an attempt;
+			// the claim query defers it until the head publishes.
+			if err := r.deferRow(ctx, row); err != nil {
+				r.Log.Warn("outbox: defer", "id", row.ID, "err", err)
+			}
+			continue
+		}
 		if err := r.publish(ctx, row); err != nil {
+			blocked[k] = true
 			r.Log.Warn("outbox: publish", "id", row.ID, "err", err)
 		}
 	}
 	return len(batch), nil
+}
+
+// deferRow releases a claimed row back to pending untouched (no attempt
+// counted, no backoff change): it was never offered to the broker.
+func (r *Relay) deferRow(ctx context.Context, row claimed) error {
+	_, err := r.DB.Exec(ctx,
+		`UPDATE outbox SET status='pending', claimed_at=NULL WHERE id=$1 AND status='publishing'`, row.ID)
+	return err
 }
 
 func (r *Relay) publish(ctx context.Context, row claimed) error {

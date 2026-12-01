@@ -212,13 +212,16 @@ func RetryWithdrawal(ctx context.Context, db Pool, id string) error {
 }
 
 // MarkWithdrawalSigned/Broadcast/Confirmed/Failed advance the machine
-// from the executor loops.
+// from the executor loops. The txid marks use COALESCE(NULLIF(...)):
+// an empty txid never wipes a txid already recorded — a signed
+// withdrawal that was in fact broadcast keeps its only chain-side
+// record (audit #83).
 func MarkWithdrawalSigned(ctx context.Context, db Pool, id, txid string) error {
-	return moveWithdrawal(ctx, db, id, WApproved, WSigned, ", txid = NULLIF($4,'')", txid)
+	return moveWithdrawal(ctx, db, id, WApproved, WSigned, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func MarkWithdrawalBroadcast(ctx context.Context, db Pool, id, txid string) error {
-	return moveWithdrawal(ctx, db, id, WSigned, WBroadcast, ", txid = NULLIF($4,'')", txid)
+	return moveWithdrawal(ctx, db, id, WSigned, WBroadcast, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func MarkWithdrawalConfirmed(ctx context.Context, db Pool, id string) error {
@@ -229,10 +232,18 @@ func MarkWithdrawalFailed(ctx context.Context, db Pool, id, detail string) error
 	return moveWithdrawal(ctx, db, id, WApproved, WFailed, ", error = $4", detail)
 }
 
+// MarkWithdrawalFailedFrom fails a withdrawal from a state other than
+// approved — the signed-state crash-recovery path and the broadcast
+// eviction path (audits #83/#84), where MarkWithdrawalFailed's pinned
+// approved→failed transition does not match the row.
+func MarkWithdrawalFailedFrom(ctx context.Context, db Pool, id, from, detail string) error {
+	return moveWithdrawal(ctx, db, id, from, WFailed, ", error = $4", detail)
+}
+
 // MarkWithdrawalSignedFrom etc. handle the broadcast→failed retry
 // path (re-signing a broadcast withdrawal after failure).
 func MarkWithdrawalSignedFromBroadcast(ctx context.Context, db Pool, id, txid string) error {
-	return moveWithdrawal(ctx, db, id, WBroadcast, WSigned, ", txid = NULLIF($4,'')", txid)
+	return moveWithdrawal(ctx, db, id, WBroadcast, WSigned, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
 func loadWithdrawalTx(ctx context.Context, tx pgx.Tx, id string) (Withdrawal, error) {

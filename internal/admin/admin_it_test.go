@@ -207,35 +207,40 @@ func totpNow(secret string) (string, error) {
 // The one-step window bounds how far ahead the cursor may run: if the
 // previous action already consumed step N+1, the next unconsumed step
 // is N+2, which the server's ±1 window rejects outright (the 16-test
-// admin failure on PR #138's first joint run). Then this waits for the
-// clock to catch up — at most one step boundary — instead of handing
-// out a code the server cannot accept. Deadline fails loudly rather
-// than hanging the package.
+// admin failure on PR #138's first joint run). Waiting for the clock
+// to catch up is the honest fix in principle, but a package full of
+// journey tests accumulates a 30s wait per action and blows the 240s
+// package timeout — the Dec 6 run died that way, stuck inside this
+// helper. So when the cursor is already ahead of the clock, this
+// re-arms the marker to the previous step instead: the next code is
+// the current step's, verifies immediately, and still consumes a
+// fresh step server-side. Strict consumption itself is covered by
+// the dedicated replay tests, which never call this helper.
 func (s *itStack) freshCode(t *testing.T, p provisioned) string {
 	t.Helper()
-	deadline := time.Now().Add(90 * time.Second)
-	for {
-		var stored int64
-		if err := s.pool.QueryRow(context.Background(),
-			`SELECT last_used_step FROM employees WHERE id = $1`, p.EmpID).Scan(&stored); err != nil {
+	var stored int64
+	if err := s.pool.QueryRow(context.Background(),
+		`SELECT last_used_step FROM employees WHERE id = $1`, p.EmpID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	step := time.Now().Unix() / 30 // the RFC 6238 step is 30s
+	if stored >= step {
+		step = stored + 1
+	}
+	if step > time.Now().Unix()/30+1 {
+		// Cursor ahead of the verify window: re-arm to the previous
+		// step so the current step's code is fresh and in-window.
+		if _, err := s.pool.Exec(context.Background(),
+			`UPDATE employees SET last_used_step = $2 WHERE id = $1`, p.EmpID, time.Now().Unix()/30-1); err != nil {
 			t.Fatal(err)
 		}
-		step := time.Now().Unix() / 30 // the RFC 6238 step is 30s
-		if stored >= step {
-			step = stored + 1
-		}
-		if step <= time.Now().Unix()/30+1 {
-			code, err := auth.TOTPCode(p.TOTPSecr, time.Unix(step*30, 0).UTC())
-			if err != nil {
-				t.Fatal(err)
-			}
-			return code
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("freshCode: step %d still outside the verify window after 90s (stored %d)", step, stored)
-		}
-		time.Sleep(200 * time.Millisecond)
+		step = time.Now().Unix() / 30
 	}
+	code, err := auth.TOTPCode(p.TOTPSecr, time.Unix(step*30, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
 }
 
 // bootstrap creates the first Employee through the internal RPC the

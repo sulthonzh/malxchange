@@ -238,9 +238,11 @@ func TestChannelActivateSurfacesAPIRefusal(t *testing.T) {
 		t.Fatalf("driver refusal: %d %s", status, raw)
 	}
 
-	// An unknown channel keeps api's 404.
+	// An unknown channel keeps api's 404. A fresh code: the sms
+	// activation above already consumed the previous step (#103).
 	stub.activateStatus["pigeon"] = http.StatusNotFound
 	stub.activateBody["pigeon"] = `{"error":"unknown code channel: \"pigeon\""}`
+	code = s.freshCode(t, root)
 	status, _, raw = s.post(t, "/api/channels/pigeon/activate",
 		fmt.Sprintf(`{"credentials":{},"code":%q}`, code), cookie)
 	if status != http.StatusNotFound || !strings.Contains(raw, "pigeon") {

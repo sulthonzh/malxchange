@@ -485,6 +485,10 @@ func TestManualAdjustmentJourney(t *testing.T) {
 	}
 
 	// Replaying the same key is a no-op: applied=false, no movement.
+	// A fresh code: the apply above already consumed the first
+	// step-up's step (#103), and the replay's Step-up check runs
+	// before idempotency is reached.
+	body = fmt.Sprintf(`{"member":"petra","coin":"USDT","amount":"90","reason":"support case #4182","key":"case-4182","code":%q}`, mustCode(t, auth, fin))
 	status, raw = call(body)
 	if status != http.StatusOK || !strings.Contains(raw, `"applied":false`) {
 		t.Fatalf("replay = %d %s, want 200 applied:false", status, raw)

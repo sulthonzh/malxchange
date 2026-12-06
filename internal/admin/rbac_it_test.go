@@ -420,7 +420,9 @@ func TestEmployeeLifecycleWithStepUp(t *testing.T) {
 		t.Fatalf("old password after reset: %d", status)
 	}
 	employee.Password = reset.OneTimePassword
-	if status, _, _ := employee.login(t, s, mustTOTP(t, employee.TOTPSecr)); status != http.StatusOK {
+	// A fresh code: the TOTP confirm during setup already consumed
+	// the current step, so the current-step code is a replay (#103).
+	if status, _, _ := employee.login(t, s, s.freshCode(t, employee)); status != http.StatusOK {
 		t.Fatalf("one-time password after reset: %d", status)
 	}
 

@@ -4,7 +4,7 @@
 
 COMPOSE      = docker compose -f deploy/docker-compose.yaml
 COMPOSE_DEV  = $(COMPOSE) -f deploy/compose.override.yaml
-COMPOSE_TEST = $(COMPOSE) -f deploy/compose.test.yaml
+COMPOSE_TEST = $(COMPOSE) -f deploy/compose.test.yaml -f deploy/compose.demo.yaml
 # deploy/.env is gitignored, so a fresh worktree lacks it — and the
 # seeding rule below would mint random creds that don't match the
 # primary checkout's running dev stack. Targets that merely source it

@@ -203,22 +203,39 @@ func totpNow(secret string) (string, error) {
 // replay tests get from bumping last_used_step. The marker read is a
 // direct table read because no served surface exposes it — the same
 // exception shiftSessions and the replay tests already rely on.
+//
+// The one-step window bounds how far ahead the cursor may run: if the
+// previous action already consumed step N+1, the next unconsumed step
+// is N+2, which the server's ±1 window rejects outright (the 16-test
+// admin failure on PR #138's first joint run). Then this waits for the
+// clock to catch up — at most one step boundary — instead of handing
+// out a code the server cannot accept. Deadline fails loudly rather
+// than hanging the package.
 func (s *itStack) freshCode(t *testing.T, p provisioned) string {
 	t.Helper()
-	var stored int64
-	if err := s.pool.QueryRow(context.Background(),
-		`SELECT last_used_step FROM employees WHERE id = $1`, p.EmpID).Scan(&stored); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		var stored int64
+		if err := s.pool.QueryRow(context.Background(),
+			`SELECT last_used_step FROM employees WHERE id = $1`, p.EmpID).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		step := time.Now().Unix() / 30 // the RFC 6238 step is 30s
+		if stored >= step {
+			step = stored + 1
+		}
+		if step <= time.Now().Unix()/30+1 {
+			code, err := auth.TOTPCode(p.TOTPSecr, time.Unix(step*30, 0).UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return code
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("freshCode: step %d still outside the verify window after 90s (stored %d)", step, stored)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-	step := time.Now().Unix() / 30 // the RFC 6238 step is 30s
-	if stored >= step {
-		step = stored + 1
-	}
-	code, err := auth.TOTPCode(p.TOTPSecr, time.Unix(step*30, 0).UTC())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return code
 }
 
 // bootstrap creates the first Employee through the internal RPC the

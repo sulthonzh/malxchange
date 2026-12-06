@@ -376,7 +376,7 @@ func TestSelfFillSettlesBothSides(t *testing.T) {
 	// USDT: the buy hold (10.00002) is consumed; the sell side credits
 	// gross minus its fee (10.00002 − 0.01) → 1000 − 10.00002 + 9.99002.
 	avail, frozen := s.balance(t, "alice", "USDT")
-	s.mustEqual(t, "alice USDT avail", avail, "999.98")
+	s.mustEqual(t, "alice USDT avail", avail, "999.99")
 	s.mustEqual(t, "alice USDT frozen", frozen, "0")
 	// BTC: the sell hold (0.0002) is consumed; the buy side credits
 	// gross minus its fee (0.0002 − 0.0000002) → 0.9998 + 0.0001998.

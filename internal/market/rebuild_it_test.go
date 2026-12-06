@@ -450,7 +450,12 @@ func TestDroppedDerivedSchemaRebuildsIdentical(t *testing.T) {
 
 	// Drop the derived schema: the endpoints fail honestly (500) while
 	// the tables are gone — never stale answers.
-	migrateMarketDown(t, s, -3)
+	// Four steps back (0005→0002: outbox_seq, markets, klines, market)
+	// leaves only platform init 0001 — the trades table lives in 0002,
+	// so three steps (-3) left it standing and the endpoint still
+	// answered 200. The -3 count predates the 0005 outbox_seq
+	// migration (Batch 2).
+	migrateMarketDown(t, s, -4)
 	if status, _ := s.getREST(t, "/internal/trades/BTC/USDT"); status != http.StatusInternalServerError {
 		t.Fatalf("GET trades with the derived schema dropped: status %d, want 500", status)
 	}

@@ -21,17 +21,17 @@
               >
                 ★
               </button>
-              {{ row.base }}/{{ row.quote }}
+              {{ row.baseCoin }}/{{ row.quoteCoin }}
             </template>
           </el-table-column>
           <el-table-column prop="last" label="Last price" min-width="110">
             <template #default="{ row }">
-              {{ row.last === '' ? '—' : formatMoneyEnUs(row.last, row.quoteScale) }}
+              {{ tickers[row.market]?.last ? formatMoneyEnUs(tickers[row.market].last, row.quoteScale) : '—' }}
             </template>
           </el-table-column>
           <el-table-column prop="turnover" label="24h turnover" min-width="120">
             <template #default="{ row }">
-              {{ formatMoneyEnUs(row.turnover, row.quoteScale) }}
+              {{ tickers[row.market]?.turnover ? formatMoneyEnUs(tickers[row.market].turnover, row.quoteScale) : '—' }}
             </template>
           </el-table-column>
         </el-table>
@@ -638,6 +638,19 @@ onUnmounted(() => {
   chart?.destroy()
   chart = null
 })
+
+// Client-side market switches can reuse this component instance (the
+// layout remount does not always take effect), so re-resolve on a pair
+// change as well — audit #97's other half, and the exact path the
+// market-switch e2e clicks through.
+watch(
+  () => route.params.pair,
+  () => {
+    void loadInitial().then(() => {
+      resubscribe()
+    })
+  },
+)
 </script>
 
 <style scoped lang="scss">

@@ -103,6 +103,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !auth.VerifyPassword(emp.PasswordHash, req.Password) {
+		// Server-side only: the client answer stays identical, but the
+		// log says which check refused (PR #138's e2e 401 cascade was
+		// undiagnosable from outside).
+		s.log.Info("admin: login refused, password mismatch", "employee", emp.ID)
 		// Only real Employee emails are counted toward the lockout.
 		if err := auth.RecordLoginFailure(r.Context(), s.pool, email); err != nil {
 			writeErr(w, s.log, err)
@@ -122,7 +126,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, http.StatusUnauthorized, "Your authenticator code is required.")
 			return
 		}
-		if step, ok := auth.VerifyTOTPStep(emp.TOTPSecret, req.Code, time.Now()); !ok || !s.consumeTOTPStep(r.Context(), emp.ID, step) {
+		step, verified := auth.VerifyTOTPStep(emp.TOTPSecret, req.Code, time.Now())
+		if !verified || !s.consumeTOTPStep(r.Context(), emp.ID, step) {
+			// Server-side only, same reason as the password branch:
+			// a wrong code and an already-consumed step (#103) are
+			// indistinguishable from outside.
+			if !verified {
+				s.log.Info("admin: login refused, TOTP code did not verify", "employee", emp.ID)
+			} else {
+				s.log.Info("admin: login refused, TOTP step already consumed", "employee", emp.ID, "step", step)
+			}
 			if err := auth.RecordLoginFailure(r.Context(), s.pool, email); err != nil {
 				writeErr(w, s.log, err)
 				return

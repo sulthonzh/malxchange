@@ -41,6 +41,10 @@ func Run(ctx context.Context, d service.Deps) error {
 	funds := newFundsAPI(d.Pool, newWalletClient(LoadFundsConfig(), d.Log), securityGate{pool: d.Pool}, member.withSession, d.Log)
 	funds.Register(d.Public)
 
+	// Rate-limit counter retention (audit issue #149): expired
+	// windows are pruned hourly; nothing else ever deletes them.
+	go sweepRateLimitCounters(ctx, d.Pool, d.Log)
+
 	// The member WebSocket: one shared consumer per topic feeding the
 	// in-process hub, /ws on the public mux (ticket #44).
 	if err := startWS(ctx, d, env); err != nil {

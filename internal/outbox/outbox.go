@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -68,6 +69,52 @@ func (o *Outbox) Enqueue(ctx context.Context, tx pgx.Tx, topic, key string, payl
 	_, err = tx.Exec(ctx,
 		`INSERT INTO outbox (id, topic, key, payload) VALUES ($1, $2, $3, $4)`,
 		e.ID, topic, key, payload)
+	return err
+}
+
+// Message is one pending outbox row for EnqueueBatch.
+type Message struct {
+	Topic   string
+	Key     string
+	Payload []byte // marshaled events.Envelope, as for Enqueue
+}
+
+// EnqueueBatch writes many event rows in ONE multi-row insert, with the
+// same per-payload envelope validation as Enqueue (issue #77: a busy
+// engine batch emits one event per fill/completion, and one insert per
+// event cost a round-trip each).
+func (o *Outbox) EnqueueBatch(ctx context.Context, tx pgx.Tx, msgs []Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(msgs))
+	topics := make([]string, len(msgs))
+	keys := make([]string, len(msgs))
+	payloads := make([][]byte, len(msgs))
+	for i, m := range msgs {
+		e, err := events.Decode(m.Payload)
+		if err != nil {
+			return err
+		}
+		ids[i], topics[i], keys[i], payloads[i] = e.ID, m.Topic, m.Key, m.Payload
+	}
+	// One multi-row VALUES insert with scalar parameters. A bytea[]
+	// array parameter does NOT round-trip: pgx's array encoding
+	// stores each element's \x-hex text form as the element's bytes,
+	// so consumers read hex text instead of the envelope JSON
+	// (caught by TestSweptSidePublishesEmptyPlate). Scalar bytea
+	// parameters, as in Enqueue, store the payload verbatim.
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO outbox (id, topic, key, payload) VALUES ")
+	args := make([]any, 0, len(msgs)*4)
+	for i := range msgs {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "($%d::uuid,$%d,$%d,$%d)", len(args)+1, len(args)+2, len(args)+3, len(args)+4)
+		args = append(args, ids[i], topics[i], keys[i], payloads[i])
+	}
+	_, err := tx.Exec(ctx, sb.String(), args...)
 	return err
 }
 

@@ -638,6 +638,19 @@ onUnmounted(() => {
   chart?.destroy()
   chart = null
 })
+
+// Client-side market switches can reuse this component instance (the
+// layout remount does not always take effect), so re-resolve on a pair
+// change as well — audit #97's other half, and the exact path the
+// market-switch e2e clicks through.
+watch(
+  () => route.params.pair,
+  () => {
+    void loadInitial().then(() => {
+      resubscribe()
+    })
+  },
+)
 </script>
 
 <style scoped lang="scss">

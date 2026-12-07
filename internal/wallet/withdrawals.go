@@ -224,8 +224,51 @@ func MarkWithdrawalBroadcast(ctx context.Context, db Pool, id, txid string) erro
 	return moveWithdrawal(ctx, db, id, WSigned, WBroadcast, ", txid = COALESCE(NULLIF($4,''), txid)", txid)
 }
 
+// MarkWithdrawalConfirmed advances broadcast → confirmed and journals
+// the withdrawal fee (audit #144). At request time the Member is
+// debited the FULL amount, so the fee rides inside the withdrawal
+// debit and never reaches the Journal as a fee: FeesCollected (the
+// SUM of kind='fee' rows) never sees it, and once the withdrawal
+// leaves the Pending/InFlight reconciliation terms at confirmation,
+// expected-hot reads short exactly the fee — permanently. The
+// transition therefore unbundles the fee in the same transaction:
+// the fee portion of the original debit is credited back against the
+// withdrawal and immediately charged as an explicit KindFee entry.
+// The Member's balance and the Journal fold are unchanged; the fee
+// is now visible to the reconciliation as collected revenue, which
+// is what it is — it never left the hot wallet on chain.
 func MarkWithdrawalConfirmed(ctx context.Context, db Pool, id string) error {
-	return moveWithdrawal(ctx, db, id, WBroadcast, WConfirmed, ", confirmed_at = now()")
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		w, err := loadWithdrawalTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if w.State != WBroadcast {
+			return fmt.Errorf("%w: withdrawal %s is %s, not broadcast", ErrInvalidState, id, w.State)
+		}
+		if w.Fee.IsPositive() {
+			if err := Post(ctx, tx, Entry{
+				Member: w.Member, Coin: w.Coin, Kind: KindWithdrawal,
+				AvailDelta: w.Fee,
+				Reason:     "withdrawal fee unbundled at confirmation",
+				IdemKey:    "withdrawal:" + id + ":fee-reclass", RefID: id,
+			}); err != nil && !errors.Is(err, ErrAlreadyApplied) {
+				return err
+			}
+			if err := Post(ctx, tx, Entry{
+				Member: w.Member, Coin: w.Coin, Kind: KindFee,
+				AvailDelta: w.Fee.Neg(),
+				Reason:     "withdrawal fee",
+				IdemKey:    "withdrawal-fee:" + id, RefID: id,
+			}); err != nil && !errors.Is(err, ErrAlreadyApplied) {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `
+			UPDATE withdrawals SET state = 'confirmed', confirmed_at = now(), updated_at = now()
+			WHERE id = $1 AND state = 'broadcast'`, id)
+		return err
+	})
 }
 
 func MarkWithdrawalFailed(ctx context.Context, db Pool, id, detail string) error {

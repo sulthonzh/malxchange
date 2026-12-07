@@ -18,9 +18,11 @@ package outbox
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -83,12 +85,23 @@ func (o *Outbox) EnqueueBatch(ctx context.Context, tx pgx.Tx, msgs []Message) er
 		}
 		ids[i], topics[i], keys[i], payloads[i] = e.ID, m.Topic, m.Key, m.Payload
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO outbox (id, topic, key, payload)
-		SELECT id, topic, key, payload
-		FROM unnest($1::text[], $2::text[], $3::text[], $4::bytea[])
-			AS t(id, topic, key, payload)`,
-		ids, topics, keys, payloads)
+	// One multi-row VALUES insert with scalar parameters. A bytea[]
+	// array parameter does NOT round-trip: pgx's array encoding
+	// stores each element's \x-hex text form as the element's bytes,
+	// so consumers read hex text instead of the envelope JSON
+	// (caught by TestSweptSidePublishesEmptyPlate). Scalar bytea
+	// parameters, as in Enqueue, store the payload verbatim.
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO outbox (id, topic, key, payload) VALUES ")
+	args := make([]any, 0, len(msgs)*4)
+	for i := range msgs {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "($%d::uuid,$%d,$%d,$%d)", len(args)+1, len(args)+2, len(args)+3, len(args)+4)
+		args = append(args, ids[i], topics[i], keys[i], payloads[i])
+	}
+	_, err := tx.Exec(ctx, sb.String(), args...)
 	return err
 }
 

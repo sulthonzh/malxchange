@@ -86,6 +86,7 @@ func TestSettlementStatementCountPerFill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct := &countingTx{Tx: tx}
 	for _, env := range envs {
 		if err := SettleEnvelope(ctx, ct, env); err != nil {

@@ -79,6 +79,7 @@ func TestKlineFoldStatementCountAndEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct := &countingTx{Tx: tx}
 	for i, fl := range fills {
 		f := events.TradeFill{
@@ -135,7 +136,11 @@ func TestKlineFoldStatementCountAndEquivalence(t *testing.T) {
 			&amount, &turnover, &fillCount, &firstAt, &firstSeq, &lastAt, &lastSeq); err != nil {
 			t.Fatal(err)
 		}
-		k := barKey{Interval(ivs), bucket}
+		// bucket.UTC(): the reference keys are built from UTC times,
+		// and a scanned timestamptz carries the session timezone's
+		// location — the same instant under a different *time.Location
+		// is a different map key.
+		k := barKey{Interval(ivs), bucket.UTC()}
 		w, ok := want[k]
 		if !ok {
 			t.Fatalf("unexpected stored bar %v", k)
@@ -193,6 +198,7 @@ func TestDepthStatementCountAndContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct := &countingTx{Tx: tx}
 	env := events.Envelope{ID: "it100-plate-1", Type: events.TopicMarketPlate, Key: "BTC/USDT", OccurredAt: time.Now().UTC()}
 	if err := applyPlate(ctx, ct, env, plate); err != nil {
@@ -249,6 +255,7 @@ func TestDepthStatementCountAndContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx2.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct2 := &countingTx{Tx: tx2}
 	one := events.Plate{Market: "BTC/USDT", Bids: levels(40000, 3)}
 	if err := applyPlate(ctx, ct2, env, one); err != nil {
@@ -268,6 +275,7 @@ func TestDepthStatementCountAndContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx3.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct3 := &countingTx{Tx: tx3}
 	empty := events.Plate{Market: "BTC/USDT", Bids: []events.PlateLevel{}}
 	if err := applyPlate(ctx, ct3, env, empty); err != nil {

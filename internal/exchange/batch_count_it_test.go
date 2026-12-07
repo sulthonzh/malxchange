@@ -59,6 +59,7 @@ func TestBatchStatementCountBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	ct := &countingTx{Tx: tx}
 	fresh, err := recordDeduped(ctx, ct, batch)
 	if err != nil {
@@ -101,6 +102,7 @@ func TestBatchStatementCountBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx2.Rollback(ctx) // no-op after Commit; keeps a failed assertion from leaking the tx into pool.Close
 	defer tx2.Rollback(ctx)
 	ct2 := &countingTx{Tx: tx2}
 	fresh2, err := recordDeduped(ctx, ct2, batch)

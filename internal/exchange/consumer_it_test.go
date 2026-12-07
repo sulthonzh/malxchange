@@ -332,8 +332,12 @@ func TestSweptSidePublishesEmptyPlate(t *testing.T) {
 	}
 
 	var payload string
+	// "Last" is the highest outbox seq — the relay's publish order.
+	// created_at cannot order rows enqueued in one transaction (they
+	// share its timestamp; audit #80), and a batch applies both
+	// commands in one transaction.
 	if err := s.pool.QueryRow(context.Background(),
-		`SELECT payload FROM outbox WHERE topic=$1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+		`SELECT payload FROM outbox WHERE topic=$1 ORDER BY seq DESC LIMIT 1`,
 		events.TopicMarketPlate).Scan(&payload); err != nil {
 		t.Fatal(err)
 	}

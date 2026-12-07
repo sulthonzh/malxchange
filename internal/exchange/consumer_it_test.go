@@ -197,22 +197,28 @@ func (s *itStack) produce(cmds ...events.OrderCommand) {
 }
 
 // drain applies polled batches until quiet (no records for a moment).
+// Each poll gets its own short deadline: an idle PollRecords blocks
+// until its context expires, so one shared 20s context made every
+// drain cost ~20s and the package blew the 240s timeout (PR #138).
 func (s *itStack) drain(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	quiet := 0
 	for quiet < 3 {
-		fetches := s.consumer.PollRecords(ctx, 100)
+		pollCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		fetches := s.consumer.PollRecords(pollCtx, 100)
+		cancel()
 		n := countRecords(fetches)
 		if n == 0 {
 			quiet++
 			continue
 		}
 		quiet = 0
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := applyFetches(ctx, s.engine, s.consumer, fetches); err != nil {
+			cancel()
 			t.Fatalf("apply: %v", err)
 		}
+		cancel()
 	}
 }
 
@@ -326,8 +332,12 @@ func TestSweptSidePublishesEmptyPlate(t *testing.T) {
 	}
 
 	var payload string
+	// "Last" is the highest outbox seq — the relay's publish order.
+	// created_at cannot order rows enqueued in one transaction (they
+	// share its timestamp; audit #80), and a batch applies both
+	// commands in one transaction.
 	if err := s.pool.QueryRow(context.Background(),
-		`SELECT payload FROM outbox WHERE topic=$1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+		`SELECT payload FROM outbox WHERE topic=$1 ORDER BY seq DESC LIMIT 1`,
 		events.TopicMarketPlate).Scan(&payload); err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,7 @@ import {
   readAdminState,
   roleIdOf,
   totpCode,
+  totpCodeFresh,
   seatPage,
 } from './helpers'
 
@@ -45,6 +46,11 @@ async function createAnnouncement(
 }
 
 test('admin-managed content reaches members through the member edge', async ({ page, request }) => {
+  // Four root sign-ins under strict TOTP consumption: each one can
+  // wait out a step boundary (~30s), so the default 120s budget is
+  // structurally too small (PR #138 diagnosis) — same allowance the
+  // guards journey takes.
+  test.setTimeout(5 * 60 * 1000)
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
   await seatPage(page)
@@ -53,13 +59,13 @@ test('admin-managed content reaches members through the member edge', async ({ p
   // Support's session owns the content mutations below; the admin-
   // journey's grant-strip test revoked support's matrix grants on a
   // shared stack, so re-grant the content strings idempotently.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const supportRole = await roleIdOf(page, 'support')
   for (const permission of ['view:announcement', 'create:announcement', 'edit:announcement', 'view:help-category', 'create:help-category', 'view:help-article', 'create:help-article']) {
     const granted = await pageApi(page, `/api/roles/${supportRole}/grants`, 'POST', { permission, granted: true })
     expect(granted.status, permission).toBe(200)
   }
-  await loginHttp(page, support.email, support.password, await totpCode(support.totpSecret))
+  await loginHttp(page, support.email, support.password, await totpCodeFresh(support.totpSecret))
   const marker = String(Date.now())
 
   // Support owns content (ADR-0012): a published announcement and a
@@ -97,7 +103,7 @@ test('admin-managed content reaches members through the member edge', async ({ p
   // Support cannot search the audit log (ADR-0012: super-admin,
   // finance, compliance only) — the super-admin re-authenticates for
   // the audit assertions.
-  await loginHttp(page, root!.email, root!.password, await totpCode(root!.totpSecret))
+  await loginHttp(page, root!.email, root!.password, await totpCodeFresh(root!.totpSecret))
   const announceAudit = await auditRows(page, { actor: support.email, action: 'create:announcement' })
   expect(announceAudit.some((row) => row.target === publishedID)).toBe(true)
   const articleAudit = await auditRows(page, { actor: support.email, action: 'create:help-article' })

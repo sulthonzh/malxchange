@@ -1,7 +1,6 @@
 package exchange
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -55,8 +54,8 @@ func TestValidatePlaceAmountBoundsDenomination(t *testing.T) {
 				ID: "ord-1", Member: "alice",
 				Side: tc.side, Kind: tc.kind, Price: tc.price, Amount: tc.amount,
 			}
-			// MaxOpen is unset, so validatePlace never touches tx.
-			got := e.validatePlace(context.Background(), nil, cfg, in)
+			// MaxOpen is unset, so the cap never reads the counts.
+			got := e.validatePlace(cfg, in, nil)
 			if tc.wantSub == "" {
 				if got != "" {
 					t.Fatalf("validatePlace = %q, want accepted", got)

@@ -20,16 +20,24 @@ https://{$MAL_DOMAIN} {
 	encode zstd gzip
 
 	# member REST API (issue #24 defines the public paths)
+	# X-Forwarded-For is pinned to the real remote host (audit #149):
+	# Caddy's default APPENDS the client IP to any inbound header, so
+	# a client could spoof the first hop — the hop the api rate
+	# limiter and the admin audit log trust as the origin.
 	handle /api/* {
-		reverse_proxy api:8080
+		reverse_proxy api:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
 	# single member WebSocket endpoint (ADR-0011)
 	handle /ws {
-		reverse_proxy api:8080
+		reverse_proxy api:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
-	# member web app, SSR (container lands with issue #24)
+	# member web app, SSR
 	reverse_proxy web:3000
 }
 
@@ -40,7 +48,9 @@ https://{$MAL_ADMIN_DOMAIN} {
 	# the app so the httpOnly session cookie rides browser requests —
 	# REST-only, no WebSocket on this vhost.
 	handle /api/* {
-		reverse_proxy admin-api:8080
+		reverse_proxy admin-api:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
 	# the admin app, SSR (spec #25, issue #56)

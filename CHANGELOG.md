@@ -9,6 +9,20 @@ audit issue #119).
 
 ## [Unreleased]
 
+### Fixed
+
+- Round-2 S3 remainder (#149, items 3–12): settle-attempts cap no
+  longer counts connection-class failures; sweep creation is backed
+  by a partial unique index (migration 0006) instead of
+  count-then-insert alone; Authenticator bind-confirm and unbind
+  consume their TOTP step like the money paths; the edge pins
+  X-Forwarded-For so the rate limiter's first hop is trustworthy;
+  executor mark errors are logged, not discarded; the wallet refuses
+  to boot when MAL_WALLET_NET and MAL_CHAIN_NET disagree;
+  redpanda-setup joins the compose resource governance; stale
+  comments corrected; happy-dom lockfile residue pruned; an
+  integration test now drives the executor's depth<0 eviction path.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

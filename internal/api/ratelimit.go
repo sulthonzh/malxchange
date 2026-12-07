@@ -4,7 +4,7 @@
 // threshold and register/phone code endpoints could pump unlimited
 // distinct targets — email bombing today, SMS toll fraud the day a
 // phone channel activates. The budgets here are Postgres fixed-window
-// counters (migration 0009): ADR-0007's no-Redis stance leaves
+// counters (migration 0010): ADR-0007's no-Redis stance leaves
 // Postgres as the only shared store, so the api middleware counts
 // there — per client IP on the public auth/code endpoints, plus an
 // aggregate per-account daily cap on code issuance.
@@ -65,7 +65,11 @@ func (l *rateLimiter) hit(ctx context.Context, bucket, subject string, limit int
 
 // clientIP is the request's source for limiting: the first
 // X-Forwarded-For hop when the edge (Caddy) supplied one, else the
-// socket peer — the same origin rule the admin audit log uses.
+// socket peer — the same origin rule the admin audit log uses. The
+// first hop is trustworthy only because the edge PINS the header to
+// the real remote host (deploy/Caddyfile, audit #149): Caddy's
+// default append behaviour would let a client spoof it, so the
+// services must never be exposed except through that edge.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		return strings.TrimSpace(strings.Split(xff, ",")[0])

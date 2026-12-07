@@ -143,8 +143,10 @@ func Load(service string) (Config, error) {
 	// literal "replace-me" for every secret, and the README manual path
 	// copies it verbatim — a stack booted on those values runs production
 	// on publicly known credentials. Refuse to boot on them anywhere a
-	// real secret is expected. (Compose also guards with ${VAR:?…}; this
-	// is the fail-fast for go run / split deployments that bypass it.)
+	// real secret is expected. (Compose defaults each secret to the
+	// sentinel when deploy/.env is absent — PR #142 replaced the
+	// ${VAR:?…} hard guards — so this refusal is also the fail-fast
+	// for go run / split deployments that bypass compose.)
 	for key, val := range map[string]string{
 		"MAL_PG_PASSWORD":    cfg.PG.Password,
 		"MAL_KAFKA_USER":     cfg.Kafka.User,

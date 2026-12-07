@@ -145,8 +145,13 @@ services:
       start_period: 10s
 
   # One-shot: mint the SASL user (idempotent — checks the list first).
+  # Governed like every other service (audit #149; it was the only
+  # one outside the issue #114 resource/logging set).
   redpanda-setup:
     image: docker.io/redpandadata/redpanda:v25.1.12
+    mem_limit: 256m
+    cpus: "0.5"
+    <<: *default-logging
     depends_on:
       redpanda:
         condition: service_healthy
@@ -262,8 +267,12 @@ services:
       # The watcher must agree with the node network (issue #89): the
       # chains profile defaults to simnet now, so the watcher does too.
       # A mainnet opt-in sets MAL_CHAIN_NET=mainnet and
-      # MAL_WALLET_NET=mainnet together.
+      # MAL_WALLET_NET=mainnet together — and since audit #149 the
+      # chain net is passed through here so the wallet REFUSES TO
+      # BOOT when the two disagree, instead of watching a mainnet
+      # node with simnet address forms.
       MAL_WALLET_NET: ${MAL_WALLET_NET:-simnet}
+      MAL_CHAIN_NET: ${MAL_CHAIN_NET:-simnet}
       MAL_EVM_RPC_URL: ${MAL_EVM_RPC_URL:-}
       MAL_EVM_RPC_FALLBACK_URL: ${MAL_EVM_RPC_FALLBACK_URL:-}
       MAL_TRON_ENDPOINT: ${MAL_TRON_ENDPOINT:-}

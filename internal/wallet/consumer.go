@@ -103,8 +103,18 @@ func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl
 		recs = append(recs, rec)
 		env, err := events.Decode(rec.Value)
 		if err != nil {
-			// Malformed producer output parks (offset commits, logged).
-			log.Error("wallet: dropping malformed envelope", "topic", rec.Topic, "err", err)
+			// An undecodable envelope can never settle, but dropping
+			// it outright loses the payload for adjudication (audit
+			// #149 item 2): park the raw record in dead_letters
+			// first, then let the offset commit as before. A failed
+			// park is fatal — the offset must not commit past a
+			// record we failed to preserve.
+			if perr := parkUndecodable(ctx, db, rec, err); perr != nil {
+				return fmt.Errorf("wallet: parking undecodable envelope from %s: %w (decode error: %v)",
+					rec.Topic, perr, err)
+			}
+			log.Error("wallet: undecodable envelope parked in dead_letters",
+				"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "err", err)
 			continue
 		}
 		envs = append(envs, env)
@@ -153,6 +163,33 @@ func settleOne(ctx context.Context, db pgxBeginTx, env events.Envelope) (err err
 	}()
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		return SettleEnvelope(ctx, tx, env)
+	})
+}
+
+// parkUndecodable preserves a record whose envelope cannot even be
+// decoded (audit #149 item 2): there is no envelope id to key on, so
+// the row takes a synthetic id from its broker coordinates and
+// topic='undecodable', born parked — it can never settle, and the
+// raw payload stays available for adjudication instead of vanishing
+// with a log line. The payload column is JSONB: a syntactically
+// valid JSON record is stored verbatim; anything else is stored as
+// a JSON string of the raw bytes, which is lossless for the text
+// envelopes are made of.
+func parkUndecodable(ctx context.Context, db pgxBeginTx, rec *kgo.Record, cause error) error {
+	payload := rec.Value
+	if !json.Valid(payload) {
+		payload, _ = json.Marshal(string(rec.Value))
+	}
+	id := fmt.Sprintf("undecodable:%s:%d:%d", rec.Topic, rec.Partition, rec.Offset)
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO dead_letters (envelope_id, topic, key, payload, attempts, last_error, parked_at)
+			VALUES ($1, 'undecodable', $2, $3, 0, $4, now())
+			ON CONFLICT (envelope_id) DO NOTHING`,
+			id, string(rec.Key), payload,
+			truncErr(fmt.Errorf("undecodable envelope from topic %s partition %d offset %d: %w",
+				rec.Topic, rec.Partition, rec.Offset, cause)))
+		return err
 	})
 }
 

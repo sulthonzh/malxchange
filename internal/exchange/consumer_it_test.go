@@ -197,22 +197,28 @@ func (s *itStack) produce(cmds ...events.OrderCommand) {
 }
 
 // drain applies polled batches until quiet (no records for a moment).
+// Each poll gets its own short deadline: an idle PollRecords blocks
+// until its context expires, so one shared 20s context made every
+// drain cost ~20s and the package blew the 240s timeout (PR #138).
 func (s *itStack) drain(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
 	quiet := 0
 	for quiet < 3 {
-		fetches := s.consumer.PollRecords(ctx, 100)
+		pollCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		fetches := s.consumer.PollRecords(pollCtx, 100)
+		cancel()
 		n := countRecords(fetches)
 		if n == 0 {
 			quiet++
 			continue
 		}
 		quiet = 0
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := applyFetches(ctx, s.engine, s.consumer, fetches); err != nil {
+			cancel()
 			t.Fatalf("apply: %v", err)
 		}
+		cancel()
 	}
 }
 

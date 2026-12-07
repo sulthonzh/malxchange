@@ -43,12 +43,28 @@ test-chain-e2e:
 # chains, mail sink, web container, Caddy edge) and runs the Playwright
 # suites in apps/web. The browser reaches the app through the edge at
 # https://exchange.example.com (mapped inside Chromium), so api and
-# WebSocket are same-origin as in production.
+# WebSocket are same-origin as in production. The suites wait for the
+# market listing to converge (both seeded markets visible) before
+# starting: placements against a not-yet-published listing answer 400
+# "market not available", which cost the suite two tests on PR #138.
+# On failure both e2e targets dump the service logs — a red run with
+# no server-side evidence is not diagnosable.
 member-e2e:
 	$(ENV_GUARD)
 	@set -a; . deploy/.env; set +a; \
 	$(COMPOSE_TEST) --profile test --profile e2e up -d --build; \
-	cd apps/web && npx playwright test
+	listing=""; \
+	for i in $$(seq 1 60); do \
+	  listing=$$(curl -sf http://127.0.0.1:18080/api/market/markets || true); \
+	  if echo "$$listing" | grep -q BTC/USDT && echo "$$listing" | grep -q ETH/USDT; then break; fi; \
+	  sleep 2; \
+	done; \
+	echo "$$listing" | grep -q BTC/USDT && echo "$$listing" | grep -q ETH/USDT || { \
+	  echo "member-e2e: market listing never converged: $$listing" >&2; exit 1; }; \
+	cd apps/web && npx playwright test; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ]; then cd ../..; $(COMPOSE_TEST) --profile test --profile e2e logs --tail 200 api market exchange; fi; \
+	exit $$rc
 
 # Admin E2E (spec #25, issue #56): boots the test+e2e profiles (the
 # admin app + admin-api behind the Caddy edge) and runs the Playwright
@@ -80,7 +96,10 @@ admin-e2e:
 	      echo "recreate the stack volumes, or export E2E_BOOTSTRAP_EMAIL/E2E_BOOTSTRAP_PASSWORD" >&2; exit 1; } ;; \
 	  *) echo "bootstrap RPC failed (rc=$$boot_rc): $$boot_out" >&2; exit 1;; \
 	esac; \
-	cd apps/admin && npx playwright test
+	cd apps/admin && npx playwright test; \
+	rc=$$?; \
+	if [ $$rc -ne 0 ]; then cd ../..; $(COMPOSE_TEST) --profile test --profile e2e logs --tail 300 admin-api api; fi; \
+	exit $$rc
 
 # Health-check the test-profile chain nodes: each must answer its
 # canonical "where am I" RPC. Run before debugging anything chain-side —

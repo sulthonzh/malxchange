@@ -46,6 +46,11 @@ async function createAnnouncement(
 }
 
 test('admin-managed content reaches members through the member edge', async ({ page, request }) => {
+  // Four root sign-ins under strict TOTP consumption: each one can
+  // wait out a step boundary (~30s), so the default 120s budget is
+  // structurally too small (PR #138 diagnosis) — same allowance the
+  // guards journey takes.
+  test.setTimeout(5 * 60 * 1000)
   const root = readAdminState()
   test.skip(!root?.totpSecret, 'needs the provisioned super-admin from the first journey')
   await seatPage(page)

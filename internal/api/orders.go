@@ -507,6 +507,14 @@ func (c *marketCache) fetch(ctx context.Context, name string) (marketSummary, er
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return marketSummary{}, fmt.Errorf("%w: decode: %v", errMarketInfoUnavailable, err)
 	}
+	if len(list) == 0 {
+		// An empty listing means the market service has not converged
+		// yet (no deployment trades zero markets). Caching it made
+		// every placement in the TTL window fail as "unknown market"
+		// (the member-e2e boot race on PR #138); answer unavailable
+		// instead so the caller fails retryable, not wrong.
+		return marketSummary{}, fmt.Errorf("%w: empty listing", errMarketInfoUnavailable)
+	}
 	byName := make(map[string]marketSummary, len(list))
 	for _, m := range list {
 		byName[m.Market] = m

@@ -97,6 +97,34 @@ func TestLoadRejectsBogusSSLMode(t *testing.T) {
 	}
 }
 
+// Issue #148: verify-full against a private-CA managed Postgres needs
+// a CA bundle — MAL_PG_SSLROOTCERT must reach the connection string,
+// and must stay absent (system roots) when unset.
+func TestLoadHonorsSSLRootCert(t *testing.T) {
+	t.Setenv("MAL_PG_PASSWORD", "pg-secret")
+	t.Setenv("MAL_KAFKA_USER", "kafka-user")
+	t.Setenv("MAL_KAFKA_PASSWORD", "kafka-secret")
+	t.Setenv("MAL_PG_SSLMODE", "verify-full")
+	t.Setenv("MAL_PG_SSLROOTCERT", "/etc/ssl/managed-ca.pem")
+
+	cfg, err := Load("api")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PG.SSLRootCert != "/etc/ssl/managed-ca.pem" {
+		t.Fatalf("SSLRootCert = %q, want the env value", cfg.PG.SSLRootCert)
+	}
+	u := cfg.PG.URL()
+	if want := "sslrootcert=%2Fetc%2Fssl%2Fmanaged-ca.pem"; !strings.Contains(u, want) {
+		t.Errorf("URL = %q, want it to contain %q", u, want)
+	}
+
+	u = PG{Host: "db", Port: "5432", Database: "malxchange", User: "api", Password: "x", Schema: "api", SSLMode: "verify-full"}.URL()
+	if strings.Contains(u, "sslrootcert") {
+		t.Errorf("URL = %q, want no sslrootcert when unset", u)
+	}
+}
+
 // Issue #113: managed-Kafka knobs parse from the environment.
 func TestLoadKafkaTLSFlags(t *testing.T) {
 	t.Setenv("MAL_PG_PASSWORD", "pg-secret")

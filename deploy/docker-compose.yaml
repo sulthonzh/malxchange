@@ -1,7 +1,7 @@
 # malxchange single-host stack (ADR-0007). Container list: caddy, postgres,
 # redpanda, redpanda-console (loopback-only), the five services plus
-# admin-api, the admin SSR app, pg-backup, and btcd/ltcd behind the
-# `chains` profile. No Redis.
+# admin-api, the admin SSR app, pg-backup (+ its watchdog), and btcd/ltcd
+# behind the `chains` profile. No Redis.
 #
 # The member web SSR container still lands with issue #24 (see the
 # commented block at the bottom).
@@ -64,6 +64,9 @@ x-service-env: &service-env
   MAL_PG_PORT: ${MAL_PG_PORT:-5432}
   MAL_PG_DATABASE: ${MAL_PG_DATABASE:-malxchange}
   MAL_PG_SSLMODE: ${MAL_PG_SSLMODE:-disable}
+  # CA bundle for verify-ca/verify-full against a private-CA managed
+  # Postgres (issue #148); empty keeps the system roots.
+  MAL_PG_SSLROOTCERT: ${MAL_PG_SSLROOTCERT:-}
   MAL_PG_MAX_CONNS: ${MAL_PG_MAX_CONNS:-8}
   MAL_KAFKA_SEEDS: ${MAL_KAFKA_SEEDS:-redpanda:9092}
   MAL_KAFKA_TLS: ${MAL_KAFKA_TLS:-false}
@@ -365,21 +368,39 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      PGHOST: postgres
+      # PGHOST/PGPORT follow the same .env knobs as the services
+      # (issue #148): on the single-host stack they default to the
+      # in-compose Postgres; a split deployment points them at the
+      # managed database instead of dumping an idle local one.
+      PGHOST: ${MAL_PG_HOST:-postgres}
+      PGPORT: ${MAL_PG_PORT:-5432}
       PGUSER: ${MAL_PG_SUPERUSER:-malxchange}
       PGPASSWORD: ${MAL_PG_SUPERUSER_PASSWORD:-replace-me}
       PGDATABASE: ${MAL_PG_DATABASE:-malxchange}
+      PGSSLMODE: ${MAL_PG_SSLMODE:-disable}
+      PGSSLROOTCERT: ${MAL_PG_SSLROOTCERT:-}
       MAL_BACKUP_KEEP: ${MAL_BACKUP_KEEP:-14}
       # Issue #91 hooks (all opt-in; deploy/README.md "Backups" has the
       # runbook): encrypt dumps at rest, copy them off-host, and POST
       # failures to an alert webhook instead of only logging them.
+      # Encryption is the age-recipient path only (issue #147): the
+      # openssl passphrase fallback is no longer interpolated into the
+      # container environment, where `docker inspect` exposed it to
+      # anyone with host docker access; existing *.enc dumps still
+      # decrypt host-side via `make restore-check`.
       MAL_BACKUP_AGE_RECIPIENT: ${MAL_BACKUP_AGE_RECIPIENT:-}
-      MAL_BACKUP_ENCRYPT_PASSPHRASE: ${MAL_BACKUP_ENCRYPT_PASSPHRASE:-}
       MAL_BACKUP_OFFHOST_CMD: ${MAL_BACKUP_OFFHOST_CMD:-}
       MAL_BACKUP_ALERT_WEBHOOK: ${MAL_BACKUP_ALERT_WEBHOOK:-}
+      # rclone reads its remotes from the mounted config dir (issue
+      # #147) — before this, the documented `rclone copy` example had
+      # no config to read inside the container and failed with "no
+      # remotes found", pushing operators to embed credentials in
+      # MAL_BACKUP_OFFHOST_CMD instead (visible in compose output).
+      RCLONE_CONFIG: /etc/rclone/rclone.conf
     volumes:
       - ${MAL_BACKUP_DIR:-./backups}:/backups
       - ./pg-backup/backup.sh:/opt/backup.sh:ro
+      - ${MAL_BACKUP_RCLONE_DIR:-./rclone}:/etc/rclone:ro
     entrypoint: ["/bin/sh", "/opt/backup.sh"]
     healthcheck:
       # Healthy means a dump (plain or encrypted) newer than 26h
@@ -389,6 +410,32 @@ services:
       timeout: 10s
       retries: 3
       start_period: 24h
+
+  # Backup watchdog (issue #147): the pg-backup healthcheck turns the
+  # sidecar unhealthy on its own, but nothing watched it — a wedged or
+  # crash-looped sidecar was silent unless someone read `docker ps`.
+  # This companion re-checks the healthcheck's own predicate (a dump
+  # newer than 26h in the shared backups dir) on the alert path: when
+  # the newest dump goes stale it POSTs the same {"text": …} alert to
+  # MAL_BACKUP_ALERT_WEBHOOK, once per episode (episode state lives
+  # in the container's writable layer, so a recreate can re-alert
+  # once; while stale it re-alerts daily). Without a webhook it
+  # still logs the staleness hourly. It mounts the backups dir
+  # read-only and never touches a dump.
+  pg-backup-watchdog:
+    build:
+      context: ./pg-backup
+      dockerfile: Dockerfile
+    image: malxchange/pg-backup:latest
+    restart: unless-stopped
+    mem_limit: 64m
+    <<: *default-logging
+    environment:
+      MAL_BACKUP_ALERT_WEBHOOK: ${MAL_BACKUP_ALERT_WEBHOOK:-}
+    volumes:
+      - ${MAL_BACKUP_DIR:-./backups}:/backups:ro
+      - ./pg-backup/health-alert.sh:/opt/health-alert.sh:ro
+    entrypoint: ["/bin/sh", "/opt/health-alert.sh"]
 
   # Chain nodes (ADR-0007/0008): own nodes for BTC/LTC deposit
   # watching, no third-party explorer in the truth path. Simnet by

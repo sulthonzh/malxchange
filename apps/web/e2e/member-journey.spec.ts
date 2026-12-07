@@ -5,7 +5,7 @@
 // profile: `npm run e2e` with the stack up.
 import { expect, test } from '@playwright/test'
 
-import { admin, API, authed, latestCode, login, register, submitKyc, totpCode } from './helpers'
+import { admin, API, authed, latestCode, login, register, submitKyc, totpCode, totpCodeFresh } from './helpers'
 
 test('member journey: register to withdraw', async ({ page, request }) => {
   const email = `e2e-${Date.now()}@example.com`
@@ -30,7 +30,8 @@ test('member journey: register to withdraw', async ({ page, request }) => {
   const begun = await authed(request, ticket.token, '/uc/authenticator/bind/begin', { code: emailCode })
   expect(begun.ok()).toBe(true)
   const { secret } = (await begun.json()) as { secret: string }
-  const live = await totpCode(secret)
+  const liveAt = Date.now()
+  const live = await totpCode(secret, liveAt)
   const confirm = await authed(request, ticket.token, '/uc/authenticator/bind/confirm', { code: live })
   expect(confirm.ok()).toBe(true)
 
@@ -67,7 +68,9 @@ test('member journey: register to withdraw', async ({ page, request }) => {
     coin: 'BTC',
     address,
     amount: '0.001',
-    code: await totpCode(secret),
+    // The bind above consumed its step's code (audit #149 item 6), so
+    // the withdraw waits for the next step's code.
+    code: await totpCodeFresh(secret, liveAt),
   })
   expect([200, 409, 403]).toContain(wdRes.status())
 })

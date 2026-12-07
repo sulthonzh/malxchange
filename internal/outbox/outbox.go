@@ -6,7 +6,11 @@
 //     to Redpanda, and marks them published only after broker ack
 //   - LISTEN/NOTIFY wakes the relay on insert; a slow poll is the safety net
 //   - rows stuck in 'publishing' (relay crash) are reclaimed after a timeout
-//   - exhausted retries land in 'failed' (the DLQ surface) for inspection
+//   - exhausted retries land in 'failed' (the DLQ surface) for inspection;
+//     the park transition also files a tripwire Incident in schemas that
+//     carry the incidents table (audit #145 — a parked head silently
+//     defers its whole key, so the park must never be silent where an
+//     Incident surface exists)
 //   - published rows are pruned on a schedule
 //   - per-(topic, key) publish order is the enqueue order (the seq
 //     column): an unpublished earlier row — pending in backoff,
@@ -18,16 +22,26 @@ package outbox
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/syaikhipin/malxchange/internal/events"
 )
+
+// IncidentKindFailed is the incidents.kind filed when a row parks at
+// status='failed' (audit #145). Only the wallet schema carries the
+// incidents table (the Wallet Ops surface); its kind CHECK is widened
+// to admit this kind by wallet migration 0006.
+const IncidentKindFailed = "outbox_failed"
 
 // Publisher publishes one event payload; the Kafka implementation lives in
 // internal/kafka (franz-go, acks=all, idempotent producer).
@@ -264,8 +278,40 @@ func (r *Relay) publish(ctx context.Context, row claimed) error {
 		row.ID, r.MaxAttempts, delay, truncate(err.Error(), 512))
 	if uerr != nil {
 		r.Log.Error("outbox: mark failure", "id", row.ID, "err", uerr)
+		return err
+	}
+	if row.Attempts+1 >= r.MaxAttempts {
+		r.fileTripwire(ctx, row, err)
 	}
 	return err
+}
+
+// fileTripwire files the Incident for a row that just parked at
+// status='failed' (audit #145): the wallet dead-letter path files a
+// poison_event Incident at its park transition, and a parked outbox
+// head deserves the same — it silently defers every later row of its
+// key until an operator adjudicates it via the failed-row surface
+// (ListFailed / RequeueFailed / DeleteFailed). The insert runs
+// against the relay's own schema; schemas without an incidents table
+// (every service but wallet) have no Incident surface, so a missing
+// table is skipped quietly and the relay WARN log stays their only
+// signal. Any other failure is logged — the park itself already
+// landed, and the failed row remains listable either way.
+func (r *Relay) fileTripwire(ctx context.Context, row claimed, cause error) {
+	detail := fmt.Sprintf("outbox row %s (topic %s, key %s) exhausted %d attempts and parked at status='failed'; "+
+		"every later row of its key is deferred until the row is requeued or deleted — last error: %s",
+		row.ID, row.Topic, row.Key, row.Attempts+1, truncate(cause.Error(), 512))
+	_, err := r.DB.Exec(ctx, `
+		INSERT INTO incidents (id, coin, kind, detail)
+		VALUES ($1, '', $2, $3)`,
+		uuid.NewString(), IncidentKindFailed, detail)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+			return // no incidents table in this schema — no tripwire surface
+		}
+		r.Log.Error("outbox: file park tripwire", "id", row.ID, "err", err)
+	}
 }
 
 func (r *Relay) prune(ctx context.Context) error {

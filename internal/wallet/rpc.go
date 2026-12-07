@@ -21,6 +21,7 @@ import (
 	"log/slog"
 
 	"github.com/syaikhipin/malxchange/internal/money"
+	"github.com/syaikhipin/malxchange/internal/outbox"
 	"github.com/syaikhipin/malxchange/internal/wallet/keys"
 )
 
@@ -73,6 +74,9 @@ func RegisterRPC(mux *http.ServeMux, r *RPC) {
 	mux.HandleFunc("POST /adjustments", r.adjustment)
 	mux.HandleFunc("GET /incidents", r.listIncidents)
 	mux.HandleFunc("POST /incidents/{id}/resolve", r.resolveIncident)
+	mux.HandleFunc("GET /outbox/failed", r.listFailedOutbox)
+	mux.HandleFunc("POST /outbox/{id}/requeue", r.requeueFailedOutbox)
+	mux.HandleFunc("POST /outbox/{id}/delete", r.deleteFailedOutbox)
 	mux.HandleFunc("GET /ops/summary", r.opsSummary)
 	mux.HandleFunc("GET /reconcile", r.reconcile)
 }
@@ -577,6 +581,45 @@ func (r *RPC) resolveIncident(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// The failed-outbox adjudication surface (audit #145): rows parked at
+// status='failed' defer their whole (topic, key) until an operator
+// requeues or deletes the head — the Incidents they file at the park
+// transition point here.
+func (r *RPC) listFailedOutbox(w http.ResponseWriter, req *http.Request) {
+	failed, err := outbox.ListFailed(req.Context(), r.DB)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	out := []map[string]any{}
+	for _, f := range failed {
+		out = append(out, map[string]any{
+			"id": f.ID, "topic": f.Topic, "key": f.Key,
+			"attempts": f.Attempts, "lastError": f.LastError,
+			"createdAt": f.CreatedAt.UTC().Format(PgTimestampText),
+		})
+	}
+	writeJSON(w, out)
+}
+
+func (r *RPC) requeueFailedOutbox(w http.ResponseWriter, req *http.Request) {
+	applied, err := outbox.RequeueFailed(req.Context(), r.DB, req.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true, "applied": applied})
+}
+
+func (r *RPC) deleteFailedOutbox(w http.ResponseWriter, req *http.Request) {
+	applied, err := outbox.DeleteFailed(req.Context(), r.DB, req.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true, "applied": applied})
 }
 
 // Journal pagination (audit issue #102): the Journal is append-only

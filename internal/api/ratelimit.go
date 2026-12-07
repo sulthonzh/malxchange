@@ -63,6 +63,46 @@ func (l *rateLimiter) hit(ctx context.Context, bucket, subject string, limit int
 	return hits <= limit, nil
 }
 
+// rateLimitRetention bounds counter history. hit only ever touches
+// the row for the window containing now, so a row is dead once its
+// window has fully passed; the longest window is the 24-hour daily
+// cap, and 25 hours keeps every live window plus an hour of slack.
+// Before this prune (audit issue #149) nothing ever deleted a row:
+// one row per (bucket, subject, window) accumulated forever.
+const rateLimitRetention = 25 * time.Hour
+
+// pruneRateLimitCounters deletes the counters whose windows have
+// fully expired — window_start older than the retention horizon can
+// never be consulted again.
+func pruneRateLimitCounters(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	tag, err := pool.Exec(ctx, `
+		DELETE FROM rate_limit_counters
+		WHERE window_start < now() - $1::interval`, rateLimitRetention)
+	if err != nil {
+		return 0, fmt.Errorf("api: prune rate limit counters: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// sweepRateLimitCounters prunes expired counters hourly for the life
+// of the service — the outbox relay's prune tick is the cadence
+// precedent. A failed prune logs and waits for the next tick: the
+// table stays correct, only its history lingers.
+func sweepRateLimitCounters(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := pruneRateLimitCounters(ctx, pool); err != nil {
+				log.Warn("api: rate limit counter prune", "err", err)
+			}
+		}
+	}
+}
+
 // clientIP is the request's source for limiting: the first
 // X-Forwarded-For hop when the edge (Caddy) supplied one, else the
 // socket peer — the same origin rule the admin audit log uses.

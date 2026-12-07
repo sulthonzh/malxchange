@@ -17,7 +17,9 @@
 #                                 off-host copy) — a failed backup must
 #                                 never be a log line nobody reads.
 # Encryption requested but unavailable is a failure (alerted), never a
-# silent plain dump. Restore rehearsal: `make restore-check`.
+# silent plain dump: the plain dump is retained on-host only and the
+# off-host copy is skipped for that dump (#146). Restore rehearsal:
+# `make restore-check`.
 set -eu
 
 KEEP="${MAL_BACKUP_KEEP:-14}"
@@ -66,12 +68,16 @@ while true; do
         alert "pg_dump failed ($(date -u +%FT%TZ)) — previous dumps retained"
         continue
     fi
+    # Fail closed (#146): when encryption was requested but failed, the
+    # plain dump stays on this host only — it is never copied off-host.
+    offhost_ok=1
     if ! final=$(encrypt "${out}"); then
-        alert "encryption failed for ${out} — plain dump retained on-host, fix the encryption config"
+        alert "encryption failed for ${out} — plain dump retained on-host ONLY, off-host copy SKIPPED; fix the encryption config"
         final="${out}"
+        offhost_ok=0
     fi
     echo "pg-backup: wrote ${final} ($(du -h "${final}" | cut -f1))"
-    if [ -n "${MAL_BACKUP_OFFHOST_CMD:-}" ]; then
+    if [ "${offhost_ok}" -eq 1 ] && [ -n "${MAL_BACKUP_OFFHOST_CMD:-}" ]; then
         if ! sh -c "${MAL_BACKUP_OFFHOST_CMD}" sh "${final}"; then
             alert "off-host copy failed for ${final} — the dump exists only on this host"
         fi

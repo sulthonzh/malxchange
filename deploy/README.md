@@ -150,8 +150,8 @@ goal (issue #91):
 - **Encryption at rest** — set `MAL_BACKUP_AGE_RECIPIENT` (an age
   public key) and dumps are stored as `*.dump.age`; or set
   `MAL_BACKUP_ENCRYPT_PASSPHRASE` for the openssl fallback (`*.enc`).
-  Requested-but-unavailable encryption fails the run and alerts; it
-  never silently writes a plain dump.
+  Requested-but-unavailable encryption fails the run and alerts; the
+  plain dump is retained on-host only and is never copied off-host.
 - **Off-host copy** — `MAL_BACKUP_OFFHOST_CMD` runs after each dump
   with the dump path as `$1`, e.g.
   `rclone copy "$1" s3:mybucket/malxchange-backups`. Until this is

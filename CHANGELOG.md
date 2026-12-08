@@ -11,6 +11,18 @@ audit issue #119).
 
 ### Fixed
 
+- BTC/LTC auto-sweeps always failed (#158): a sweep is created at
+  the deposit address's full UTXO balance, and the consolidation
+  output named that same full amount, so the build had no source
+  for its fee and `BuildSign` refused it (`outputs >= inputs`).
+  `driveSweep` now reserves the fee out of the swept amount — the
+  UTXO mirror of the native fee allowance — via the new
+  `btc.SweepFeeReserveSat` (the fee `BuildSign` targets for the
+  input count at the live rate, plus the change-dust margin, which
+  returns to the hot address as change). A balance that cannot
+  cover the reserve fails once with the native path's clear reason
+  instead of the misleading build error. Sweep lifecycle and dust
+  integration tests land alongside.
 - Round-2 S3 remainder (#149, items 3–12): settle-attempts cap no
   longer counts connection-class failures; sweep creation is backed
   by a partial unique index (migration 0006) instead of

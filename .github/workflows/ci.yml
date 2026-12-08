@@ -5,8 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege (audit #118): every job here only reads the repo.
+permissions:
+  contents: read
+
+# One active run per ref; a newer pull-request push cancels the stale
+# run instead of letting both burn the compose boots (audit #118).
+# Main-branch runs are never cancelled — a merged result must finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-unit:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +31,10 @@ jobs:
       - run: make installer-check
 
   integration:
+    timeout-minutes: 20
+    # Boot-cost gate (audit #118): do not pay the compose
+    # boot when the cheap lint/unit job already failed.
+    needs: lint-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +50,7 @@ jobs:
         run: make test-integration
 
   web:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +71,7 @@ jobs:
           npm run build
 
   admin:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +92,10 @@ jobs:
           npm run build
 
   build-images:
+    timeout-minutes: 30
+    # Boot-cost gate (audit #118): do not pay the compose
+    # boot when the cheap lint/unit job already failed.
+    needs: lint-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +103,10 @@ jobs:
         run: cd deploy && docker compose -f docker-compose.yaml build
 
   test-profile:
+    timeout-minutes: 30
+    # Boot-cost gate (audit #118): do not pay the compose
+    # boot when the cheap lint/unit job already failed.
+    needs: lint-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +125,10 @@ jobs:
         run: make test-chain-e2e
 
   admin-e2e:
+    timeout-minutes: 60
+    # Boot-cost gate (audit #118): do not pay the compose
+    # boot when the cheap lint/unit job already failed.
+    needs: lint-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +154,10 @@ jobs:
   # CI is audit issue #98 (it existed as `make member-e2e` but never
   # ran anywhere).
   member-e2e:
+    timeout-minutes: 20
+    # Boot-cost gate (audit #118): do not pay the compose
+    # boot when the cheap lint/unit job already failed.
+    needs: lint-unit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -146,6 +180,7 @@ jobs:
   # tree. Unfixed-elsewhere findings stay visible in the report but do
   # not gate (nothing to fix by bumping; track them in issues instead).
   govulncheck:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -158,6 +193,7 @@ jobs:
           govulncheck ./...
 
   trivy-fs:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

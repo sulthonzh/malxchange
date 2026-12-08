@@ -29,6 +29,9 @@ import (
 // failures back off and surface on the Wallet Ops page instead.
 func Run(ctx context.Context, d service.Deps) error {
 	env := LoadWalletEnv()
+	if err := env.CheckNetAgreement(); err != nil {
+		return err
+	}
 
 	senders, hotAddrs, err := buildSenders(ctx, env, d.Log)
 	if err != nil {

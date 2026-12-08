@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 // Postgres/Kafka/HTTP).
 type WalletEnv struct {
 	Net            string // keys.MainNet | keys.SimNet (address encoding)
+	ChainNet       string // MAL_CHAIN_NET as passed through by compose; "" when unknown
 	KeystorePath   string // encrypted hot keystore; "" = watch-only
 	Passphrase     string // env-file passphrase (MAL_HOT_KEYSTORE_PASSPHRASE)
 	PollInterval   string // watcher cadence (time.ParseDuration)
@@ -41,6 +43,7 @@ func LoadWalletEnv() WalletEnv {
 	envOnce.Do(func() {
 		envVal = WalletEnv{
 			Net:            config.EnvDefault("MAL_WALLET_NET", keys.MainNet),
+			ChainNet:       os.Getenv("MAL_CHAIN_NET"),
 			KeystorePath:   os.Getenv("MAL_WALLET_KEYSTORE"),
 			Passphrase:     os.Getenv("MAL_HOT_KEYSTORE_PASSPHRASE"),
 			PollInterval:   config.EnvDefault("MAL_WALLET_POLL", "2s"),
@@ -63,6 +66,21 @@ func LoadWalletEnv() WalletEnv {
 // WalletNet is the address-encoding network (mainnet unless the test
 // profile sets simnet).
 func WalletNet() string { return LoadWalletEnv().Net }
+
+// CheckNetAgreement is the boot cross-check (audit #149): compose
+// passes MAL_CHAIN_NET — the network the in-compose btcd/ltcd nodes
+// run — into the wallet alongside MAL_WALLET_NET, the watcher's
+// address-encoding network. The two used to be set independently, so
+// MAL_CHAIN_NET=mainnet alone produced a mainnet node watched with
+// simnet address forms, and deposits never matched. When both are
+// known they must agree. An unset ChainNet (external nodes, direct
+// go runs) skips the check: there is no local node to agree with.
+func (e WalletEnv) CheckNetAgreement() error {
+	if e.ChainNet == "" || e.ChainNet == e.Net {
+		return nil
+	}
+	return fmt.Errorf("wallet: MAL_WALLET_NET=%s disagrees with MAL_CHAIN_NET=%s — the watcher would decode the node's addresses in the wrong network; set both to the same network", e.Net, e.ChainNet)
+}
 
 // readSecretLine reads a single line from a file (passphrase-file
 // support for dev/test; production uses the env var).

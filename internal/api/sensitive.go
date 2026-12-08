@@ -571,6 +571,39 @@ type authenticatorConfirmRequest struct {
 	Code string `json:"code"` // a live code from the authenticator app
 }
 
+// consumeBindingStep verifies a live Authenticator code for the
+// bind-confirm / unbind flows and consumes its step on the binding
+// row — the VerifyTOTPStep + CAS discipline the money paths use
+// (audit #103), extended to these two flows by audit #149 so no
+// surface accepts a replayed code. mutate runs inside the same
+// transaction, after the step is consumed; consumed=false means the
+// code was wrong or its step was already spent.
+func (a *memberAPI) consumeBindingStep(ctx context.Context, memberID, secret, code string, mutate func(tx pgx.Tx) error) (bool, error) {
+	step, ok := auth.VerifyTOTPStep(secret, code, time.Now())
+	if !ok {
+		return false, nil
+	}
+	consumed := false
+	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE authenticator_bindings SET last_used_step = $2
+			 WHERE member_id = $1 AND last_used_step < $2`,
+			memberID, int64(step))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return nil // step already spent — a replay, refused
+		}
+		consumed = true
+		return mutate(tx)
+	})
+	if err != nil {
+		return false, err
+	}
+	return consumed, nil
+}
+
 func (a *memberAPI) handleAuthenticatorConfirm(w http.ResponseWriter, r *http.Request, s auth.Session) {
 	var req authenticatorConfirmRequest
 	if !decodeBody(w, r, &req) {
@@ -587,14 +620,18 @@ func (a *memberAPI) handleAuthenticatorConfirm(w http.ResponseWriter, r *http.Re
 		writeErr(w, a.log, err)
 		return
 	}
-	if !auth.VerifyTOTP(secret, req.Code, time.Now()) {
-		WriteError(w, http.StatusBadRequest, "That authenticator code is not correct. Check the time on your phone and try again.")
+	consumed, err := a.consumeBindingStep(r.Context(), s.MemberID, secret, req.Code, func(tx pgx.Tx) error {
+		_, err := tx.Exec(r.Context(),
+			`UPDATE authenticator_bindings SET enabled = TRUE, confirmed_at = now() WHERE member_id = $1`,
+			s.MemberID)
+		return err
+	})
+	if err != nil {
+		writeErr(w, a.log, err)
 		return
 	}
-	if _, err := a.pool.Exec(r.Context(),
-		`UPDATE authenticator_bindings SET enabled = TRUE, confirmed_at = now() WHERE member_id = $1`,
-		s.MemberID); err != nil {
-		writeErr(w, a.log, err)
+	if !consumed {
+		WriteError(w, http.StatusBadRequest, "That authenticator code is not correct. Check the time on your phone and try again.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "authenticator bound"})
@@ -629,13 +666,17 @@ func (a *memberAPI) handleAuthenticatorUnbind(w http.ResponseWriter, r *http.Req
 		writeErr(w, a.log, err)
 		return
 	}
-	if !auth.VerifyTOTP(secret, req.Code, time.Now()) {
-		WriteError(w, http.StatusBadRequest, "That authenticator code is not correct. Check the time on your phone and try again.")
+	consumed, err := a.consumeBindingStep(r.Context(), m.ID, secret, req.Code, func(tx pgx.Tx) error {
+		_, err := tx.Exec(r.Context(),
+			`DELETE FROM authenticator_bindings WHERE member_id = $1`, m.ID)
+		return err
+	})
+	if err != nil {
+		writeErr(w, a.log, err)
 		return
 	}
-	if _, err := a.pool.Exec(r.Context(),
-		`DELETE FROM authenticator_bindings WHERE member_id = $1`, m.ID); err != nil {
-		writeErr(w, a.log, err)
+	if !consumed {
+		WriteError(w, http.StatusBadRequest, "That authenticator code is not correct. Check the time on your phone and try again.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "authenticator unbound"})

@@ -96,6 +96,18 @@ function base32Decode(secret: string): Uint8Array {
   })
   return bytes
 }
+/** First TOTP code whose step is strictly after the step consumed at
+ * `consumedAt`. Bind/confirm consumes its step (audit #149 item 6), so
+ * a later gated call inside the same 30s window must wait for the
+ * next step instead of replaying the consumed code. */
+export async function totpCodeFresh(secret: string, consumedAt: number): Promise<string> {
+  const consumedStep = Math.floor(consumedAt / 30000)
+  for (;;) {
+    const now = Date.now()
+    if (Math.floor(now / 30000) > consumedStep) return totpCode(secret, now)
+    await new Promise((r) => setTimeout(r, 500))
+  }
+}
 /** RFC 6238 TOTP (SHA-1, 30s step, 6 digits) for the live-code steps. */
 export async function totpCode(secret: string, at = Date.now()): Promise<string> {
   const key = Uint8Array.from(base32Decode(secret)).buffer as ArrayBuffer

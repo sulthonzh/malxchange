@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 )
 
@@ -56,6 +57,11 @@ type Sweep struct {
 
 // CreateSweep opens a pending sweep (idempotent per address while one
 // is in flight: an open sweep for the same address blocks a new one).
+// The count is the friendly path; the partial unique index
+// sweeps_open_address_idx (migration 0006) is the invariant — a
+// concurrent creation that slips between count and insert surfaces
+// as its violation and is translated into the same refusal
+// (audit #149).
 func CreateSweep(ctx context.Context, db Pool, coin, address string, amount decimal.Decimal) (Sweep, error) {
 	id := uuid.NewString()
 	s := Sweep{ID: id, Coin: coin, Address: address, Amount: amount, State: SPending}
@@ -73,7 +79,14 @@ func CreateSweep(ctx context.Context, db Pool, coin, address string, amount deci
 		_, err := tx.Exec(ctx, `
 			INSERT INTO sweeps (id, coin, address, amount, state)
 			VALUES ($1, $2, $3, $4, 'pending')`, id, coin, address, amount.String())
-		return err
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "sweeps_open_address_idx" {
+				return fmt.Errorf("sweep already in flight for %s", address)
+			}
+			return err
+		}
+		return nil
 	})
 	if err != nil {
 		return Sweep{}, err

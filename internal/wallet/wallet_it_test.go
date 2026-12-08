@@ -14,8 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +37,7 @@ import (
 	"github.com/syaikhipin/malxchange/internal/money"
 	"github.com/syaikhipin/malxchange/internal/pgmig"
 	"github.com/syaikhipin/malxchange/internal/wallet/chain"
+	"github.com/syaikhipin/malxchange/internal/wallet/chain/btc"
 	"github.com/syaikhipin/malxchange/internal/wallet/keys"
 )
 
@@ -847,6 +851,122 @@ func TestEvictedBroadcastWithdrawalRetryAndRefund(t *testing.T) {
 	s.mustEqual(t, "hank ETH (w1 out, w2 refunded)", avail, "8")
 }
 
+// TestEvictedBroadcastFailsThroughExecutor is the audit #149
+// eviction IT — the gap behind audit #84's verification: the #84
+// test above hand-marks the failure, so confirmTx's depth<0 wiring
+// (failEvicted + MarkWithdrawalFailedFrom) was code-verified only.
+// Here a btcd fake that knows no transaction (every
+// getrawtransaction answers RPC -5, so the real client's Depth is
+// definitively -1) drives a broadcast withdrawal through
+// execWithdrawals: the executor itself must file the chain_error
+// Incident and fail the record, and the retry/refund resolutions
+// must attach to the executor-produced failure.
+func TestEvictedBroadcastFailsThroughExecutor(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	s.produce(events.TopicMemberRegister, "m-erin", events.MemberRegistered{MemberID: "erin"})
+	s.drain(t)
+	if err := Credit(ctx, s.pool, "erin", "BTC", KindAdjustment,
+		"test faucet", "it-faucet:erin", money.MustParse("10"), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	coin, err := GetCoin(ctx, s.pool, "BTC")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"}}`)
+	}))
+	defer srv.Close()
+	rpc, err := btc.NewRPC("btc", srv.URL, "u", "p", false, "simnet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	senders := &Senders{UTXO: map[string]*btc.RPC{"btc": rpc}}
+
+	broadcast := func() Withdrawal {
+		w, err := RequestWithdrawal(ctx, s.pool, coin, "erin", "mvPkf2g9pLRf8bQrGSQSQtwvK8xDmTYVCr", money.MustParse("2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := AuditWithdrawal(ctx, s.pool, w.ID, true, "fin@x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := MarkWithdrawalSigned(ctx, s.pool, w.ID, "txevict"); err != nil {
+			t.Fatal(err)
+		}
+		if err := MarkWithdrawalBroadcast(ctx, s.pool, w.ID, "txevict"); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+
+	// First eviction: the executor fails the record and files the
+	// incident; retry re-arms it.
+	w1 := broadcast()
+	if err := execWithdrawals(ctx, s.pool, senders, s.log); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadWithdrawal(ctx, s.pool, w1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WFailed {
+		t.Fatalf("state = %s, want failed (executor eviction path)", got.State)
+	}
+	if !strings.Contains(got.Error, "evicted") {
+		t.Fatalf("error = %q, want the eviction detail", got.Error)
+	}
+	var incidents int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM incidents WHERE coin = 'BTC' AND kind = 'chain_error'`).Scan(&incidents); err != nil {
+		t.Fatal(err)
+	}
+	if incidents != 1 {
+		t.Fatalf("chain_error incidents = %d, want 1 (failEvicted)", incidents)
+	}
+	if err := RetryWithdrawal(ctx, s.pool, w1.ID); err != nil {
+		t.Fatalf("retry after executor eviction: %v", err)
+	}
+	got, err = LoadWithdrawal(ctx, s.pool, w1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WApproved {
+		t.Fatalf("after retry state = %s, want approved", got.State)
+	}
+
+	// Second eviction (a fresh withdrawal — w1 sits approved again
+	// and is out of this pass's way once failed by the missing
+	// signer, which does not touch the refund assertions): refund
+	// restores the member's balance.
+	w2 := broadcast()
+	if err := execWithdrawals(ctx, s.pool, senders, s.log); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadWithdrawal(ctx, s.pool, w2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WFailed {
+		t.Fatalf("second withdrawal state = %s, want failed (executor eviction path)", got.State)
+	}
+	if err := RefundWithdrawal(ctx, s.pool, w2.ID, "fin@x"); err != nil {
+		t.Fatalf("refund after executor eviction: %v", err)
+	}
+	got, err = LoadWithdrawal(ctx, s.pool, w2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != WRefunded {
+		t.Fatalf("after refund state = %s, want refunded", got.State)
+	}
+	avail, _ := s.balance(t, "erin", "BTC")
+	s.mustEqual(t, "erin BTC (w1 out, w2 refunded)", avail, "8")
+}
+
 // TestReconcileCountsPendingWithdrawal is the audit #111 regression:
 // a withdrawal that is merely approved (debited in the Ledger, funds
 // still in the hot wallet) must reconcile OK via the explicit pending
@@ -908,6 +1028,11 @@ type fakeBlock struct {
 type fakeChain struct {
 	tip    int64
 	blocks map[int64]fakeBlock
+	// depth is the scripted Depth answer (audit #149): 0 by default —
+	// the pre-#149 fake could answer nothing else — and a scenario
+	// scripts -1 to drive the eviction paths with a chain that
+	// definitively no longer knows the tx.
+	depth int64
 }
 
 func (f *fakeChain) Height(context.Context) (int64, error) { return f.tip, nil }
@@ -932,7 +1057,7 @@ func (f *fakeChain) TxExists(_ context.Context, txid string, height int64) (bool
 	return false, nil
 }
 
-func (f *fakeChain) Depth(context.Context, string) (int64, error) { return 0, nil }
+func (f *fakeChain) Depth(context.Context, string) (int64, error) { return f.depth, nil }
 func (f *fakeChain) Decimals(context.Context, string) (int32, error) {
 	return 8, nil
 }

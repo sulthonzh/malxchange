@@ -3,11 +3,15 @@ package wallet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/syaikhipin/malxchange/internal/events"
@@ -24,7 +28,40 @@ const ConsumerGroup = "wallet-ledger"
 // Below the cap a failure is still fatal: restart + idempotent
 // redelivery is the recovery for transient faults, and the crash loop
 // is the alarm. A package var so tests can lower it.
+//
+// Connection-class failures (isConnClassError) never increment the
+// counter (audit #149): they are infrastructure weather — a Postgres
+// restart or a crash-loop deploy — not an envelope fault, and five of
+// them in a row used to park a perfectly good fill with its holds
+// frozen.
 var MaxSettleAttempts = 5
+
+// isConnClassError reports whether err is a connection-class failure:
+// the server was unreachable, restarting, or the connection died
+// mid-flight. SQLSTATE class 08 is the connection exception family;
+// 57P01/57P02/57P03 are the shutdown-in-progress codes a restart
+// answers with; a pgconn.ConnectError never got a server response at
+// all; and a bare net.Error is the transport dying underneath pgx.
+// Everything else — constraint violations, bad data, logic errors —
+// is an envelope fault and counts toward the park cap.
+func isConnClassError(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case strings.HasPrefix(pgErr.Code, "08"):
+			return true
+		case pgErr.Code == "57P01", pgErr.Code == "57P02", pgErr.Code == "57P03":
+			return true
+		}
+		return false
+	}
+	var connErr *pgconn.ConnectError
+	if errors.As(err, &connErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
 
 // ConsumeLedgerTopics is the settlement loop: poll → decode → settle
 // each envelope in its own transaction (inbox dedupe + Journal +
@@ -88,6 +125,14 @@ func applyLedgerFetches(ctx context.Context, db pgxBeginTx, log *slog.Logger, cl
 
 	for _, env := range envs {
 		if err := settleOne(ctx, db, env); err != nil {
+			if isConnClassError(err) {
+				// Infrastructure weather, not an envelope fault:
+				// fatal as usual, but the attempts counter is NOT
+				// incremented — a database restart must not burn a
+				// good envelope's budget toward the park cap
+				// (audit #149).
+				return fmt.Errorf("settle %s %s: %w (connection-class — fatal, attempt not counted)", env.Type, env.ID, err)
+			}
 			parked, rerr := recordSettleFailure(ctx, db, env, err)
 			if rerr != nil {
 				return fmt.Errorf("wallet: recording settle failure for %s %s: %w (original: %v)",

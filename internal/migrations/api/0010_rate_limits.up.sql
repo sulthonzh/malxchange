@@ -1,4 +1,4 @@
--- 0009_rate_limits: fixed-window rate-limit counters (audit issue
+-- 0010_rate_limits: fixed-window rate-limit counters (audit issue
 -- #104). ADR-0007's no-Redis stance leaves Postgres as the only shared
 -- store, so per-IP request budgets and the aggregate per-account daily
 -- code cap count here — one row per (bucket, subject, window), bumped

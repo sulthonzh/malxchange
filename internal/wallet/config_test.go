@@ -27,3 +27,27 @@ func TestChainTLSSkipVerifyFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// The watcher/node network cross-check (audit #149): when compose
+// tells the wallet which network its in-compose nodes run
+// (MAL_CHAIN_NET), a MAL_WALLET_NET that disagrees must refuse to
+// boot — a mainnet node watched with simnet address forms credits
+// nothing. Unset chain net (external nodes) skips the check.
+func TestCheckNetAgreement(t *testing.T) {
+	for _, c := range []struct {
+		net, chain string
+		wantErr    bool
+	}{
+		{"mainnet", "mainnet", false},
+		{"simnet", "simnet", false},
+		{"simnet", "", false}, // external nodes: nothing to agree with
+		{"mainnet", "", false},
+		{"simnet", "mainnet", true}, // the audited footgun
+		{"mainnet", "simnet", true},
+	} {
+		err := WalletEnv{Net: c.net, ChainNet: c.chain}.CheckNetAgreement()
+		if (err != nil) != c.wantErr {
+			t.Errorf("Net=%s ChainNet=%q: err = %v, wantErr %v", c.net, c.chain, err, c.wantErr)
+		}
+	}
+}

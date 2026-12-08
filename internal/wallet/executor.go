@@ -89,7 +89,9 @@ func execWithdrawals(ctx context.Context, db Pool, s *Senders, log *slog.Logger)
 		}
 		txid, err := signAndBroadcast(ctx, db, s, coin, w.Address, w.Net)
 		if err != nil {
-			_ = MarkWithdrawalFailed(ctx, db, w.ID, truncErr(err))
+			if ferr := MarkWithdrawalFailed(ctx, db, w.ID, truncErr(err)); ferr != nil {
+				log.Error("withdrawal: fail mark failed", "id", w.ID, "err", ferr)
+			}
 			log.Error("withdrawal sign/broadcast failed", "id", w.ID, "err", err)
 			continue
 		}
@@ -130,7 +132,9 @@ func execWithdrawals(ctx context.Context, db Pool, s *Senders, log *slog.Logger)
 			log.Error("withdrawal re-broadcast failed", "id", w.ID, "err", err)
 			continue
 		}
-		_ = MarkWithdrawalBroadcast(ctx, db, w.ID, txid)
+		if err := MarkWithdrawalBroadcast(ctx, db, w.ID, txid); err != nil {
+			log.Error("withdrawal recovery: broadcast mark failed", "id", w.ID, "err", err)
+		}
 	}
 	// broadcast → confirmed at the Coin's confirmation count.
 	out, err := takeWithdrawalsIn(ctx, db, WBroadcast)

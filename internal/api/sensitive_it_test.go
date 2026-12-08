@@ -74,7 +74,13 @@ func (s *itStack) bindAuthenticator(token, email string) string {
 	if secret == "" {
 		s.t.Fatalf("authenticator begin returned no secret: %v", body)
 	}
-	live, err := auth.TOTPCode(secret, time.Now())
+	// Confirm with the PREVIOUS step's code: bind-confirm consumes
+	// its step (audit #149, the #103 discipline), so spending the
+	// current step here would leave the test's own first gated
+	// action (unbind, gate verification) holding a replayed code.
+	// The ±1-step window accepts the previous step, and consuming
+	// it leaves the current step fresh.
+	live, err := auth.TOTPCode(secret, time.Now().Add(-30*time.Second))
 	if err != nil {
 		s.t.Fatal(err)
 	}

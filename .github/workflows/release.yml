@@ -1,0 +1,97 @@
+name: release
+
+# Release plumbing (audit issue #119). Versioning is Semantic Versioning:
+# pushing a tag like v1.2.3 builds every production image, publishes them
+# to GHCR under that version (plus `latest`), and cuts a GitHub Release
+# whose notes are the matching CHANGELOG.md section.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # create the GitHub Release
+  packages: write # push images to GHCR
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Go services: one Dockerfile, SERVICE selects the cmd/ package —
+          # the same set `docker compose build` produces on main.
+          - service: api
+            context: .
+            dockerfile: deploy/Dockerfile
+            build_args: |
+              SERVICE=api
+          - service: exchange
+            context: .
+            dockerfile: deploy/Dockerfile
+            build_args: |
+              SERVICE=exchange
+          - service: market
+            context: .
+            dockerfile: deploy/Dockerfile
+            build_args: |
+              SERVICE=market
+          - service: wallet
+            context: .
+            dockerfile: deploy/Dockerfile
+            build_args: |
+              SERVICE=wallet
+          - service: admin-api
+            context: .
+            dockerfile: deploy/Dockerfile
+            build_args: |
+              SERVICE=admin-api
+          - service: admin
+            context: apps/admin
+            dockerfile: apps/admin/Dockerfile
+            build_args: ""
+          - service: web
+            context: apps/web
+            dockerfile: apps/web/Dockerfile
+            build_args: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          build-args: ${{ matrix.build_args }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/malxchange/${{ matrix.service }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository_owner }}/malxchange/${{ matrix.service }}:latest
+
+  release:
+    needs: images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the GitHub Release from the CHANGELOG section
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v ver="$ver" '
+            /^## \[/ { if (found) exit; if (index($0, "[" ver "]")) found=1; next }
+            found { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "Release ${GITHUB_REF_NAME} — see CHANGELOG.md." > /tmp/release-notes.md
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file /tmp/release-notes.md

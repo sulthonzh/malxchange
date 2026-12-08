@@ -13,6 +13,10 @@
 //	                         network is private; split deployments pointing
 //	                         at a managed Postgres set "require" or stricter,
 //	                         audit issue #113)
+//	MAL_PG_SSLROOTCERT       CA bundle path for sslmode=verify-ca /
+//	                         verify-full against a private-CA managed
+//	                         Postgres (empty = system roots, audit
+//	                         issue #148)
 //	MAL_PG_MAX_CONNS         pool size cap per service (default 8, audit
 //	                         issue #114)
 //	MAL_KAFKA_SEEDS          comma-separated brokers (default "redpanda:9092")
@@ -54,7 +58,12 @@ type PG struct {
 	Password string
 	Schema   string
 	SSLMode  string
-	MaxConns int32
+	// SSLRootCert is the CA bundle path libpq verifies the server
+	// against under verify-ca/verify-full; empty keeps the system
+	// roots (public-CA managed Postgres). Inexpressible before issue
+	// #148 — verify-full against a private CA could not be wired.
+	SSLRootCert string
+	MaxConns    int32
 }
 
 // pgSSLModes is the libpq sslmode vocabulary; anything else is a typo
@@ -84,6 +93,9 @@ func (p PG) URL() string {
 	// QueryEscape is stable.
 	q := u.Query()
 	q.Set("sslmode", sslMode)
+	if p.SSLRootCert != "" {
+		q.Set("sslrootcert", p.SSLRootCert)
+	}
 	q.Set("search_path", p.Schema)
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -109,13 +121,14 @@ func Load(service string) (Config, error) {
 		Service:  service,
 		HTTPAddr: envDefault("MAL_HTTP_ADDR", ":8080"),
 		PG: PG{
-			Host:     envDefault("MAL_PG_HOST", "postgres"),
-			Port:     envDefault("MAL_PG_PORT", "5432"),
-			Database: envDefault("MAL_PG_DATABASE", "malxchange"),
-			User:     envDefault("MAL_PG_USER", service),
-			Password: os.Getenv("MAL_PG_PASSWORD"),
-			Schema:   envDefault("MAL_PG_SCHEMA", service),
-			SSLMode:  envDefault("MAL_PG_SSLMODE", "disable"),
+			Host:        envDefault("MAL_PG_HOST", "postgres"),
+			Port:        envDefault("MAL_PG_PORT", "5432"),
+			Database:    envDefault("MAL_PG_DATABASE", "malxchange"),
+			User:        envDefault("MAL_PG_USER", service),
+			Password:    os.Getenv("MAL_PG_PASSWORD"),
+			Schema:      envDefault("MAL_PG_SCHEMA", service),
+			SSLMode:     envDefault("MAL_PG_SSLMODE", "disable"),
+			SSLRootCert: envDefault("MAL_PG_SSLROOTCERT", ""),
 		},
 		Kafka: Kafka{
 			Seeds:         splitSeeds(envDefault("MAL_KAFKA_SEEDS", "redpanda:9092")),

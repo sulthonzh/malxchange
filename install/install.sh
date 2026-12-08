@@ -3,11 +3,22 @@
 #
 #   install/install.sh --domain exchange.example.com [--admin-domain ...]
 #                      [--repo-root /path/to/checkout] [--with-chains]
+#                      [--backup-encrypt] [--backup-offhost s3:bucket/path]
+#                      [--backup-alert-webhook https://hooks.example/…]
 #
 # Chain nodes (btcd/ltcd) are OFF by default (issue #89): they sync
 # simnet unless MAL_CHAIN_NET=mainnet, and a mainnet sync wants 100GB+
 # of disk — far beyond the recommended 40 GB host. --with-chains opts
 # in; --without-chains is accepted for compatibility and is the default.
+#
+# Backup hardening (issue #147): the #91 hooks used to be manual .env
+# surgery after install, so a default install silently produced
+# same-host, unencrypted, unalerted dumps. --backup-encrypt mints an
+# age keypair (recipient into .env; the identity is printed once and
+# stored root-only with the credentials), --backup-offhost provisions
+# the rclone config + off-host command, and --backup-alert-webhook
+# wires failure alerting. With any backup flag set, a weekly cron.d
+# entry schedules the restore rehearsal.
 #
 # Idempotent: re-running preserves every existing secret in deploy/.env
 # and converges the stack (`docker compose up -d --wait`). The first-run
@@ -21,6 +32,9 @@ DOMAIN=""
 ADMIN_DOMAIN=""
 REPO_ROOT=""
 WITH_CHAINS=0
+BACKUP_ENCRYPT=0
+BACKUP_OFFHOST=""
+BACKUP_ALERT_WEBHOOK=""
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARNING:\033[0m %s\n' "$*" >&2; }
@@ -33,7 +47,10 @@ while [ $# -gt 0 ]; do
         --repo-root)    REPO_ROOT="${2:?}"; shift 2 ;;
         --with-chains)    WITH_CHAINS=1; shift ;;
         --without-chains) WITH_CHAINS=0; shift ;;
-        -h|--help)      sed -n '2,12p' "$0"; exit 0 ;;
+        --backup-encrypt)      BACKUP_ENCRYPT=1; shift ;;
+        --backup-offhost)      BACKUP_OFFHOST="${2:?}"; shift 2 ;;
+        --backup-alert-webhook) BACKUP_ALERT_WEBHOOK="${2:?}"; shift 2 ;;
+        -h|--help)      sed -n '2,28p' "$0"; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
 done
@@ -118,6 +135,84 @@ if [ ! -f "${CRED_FILE}" ]; then
 fi
 mkdir -p "${DEPLOY_DIR}/backups"
 
+# ------------------------------------------------------- backup hooks
+# Issue #147 provisioning: with the --backup-* flags, a fresh install
+# produces encrypted, off-host-pushed, alerting backups with no manual
+# .env surgery. All steps are idempotent like the rest of the
+# installer (env_add never overwrites; the keypair is minted once).
+AGE_IDENTITY_FILE="${CRED_DIR}/age-identity.txt"
+AGE_MINTED=0
+if [ "${BACKUP_ENCRYPT}" = 1 ]; then
+    if env_set MAL_BACKUP_AGE_RECIPIENT; then
+        say "backup encryption already provisioned (MAL_BACKUP_AGE_RECIPIENT is set)"
+        [ -f "${AGE_IDENTITY_FILE}" ] || warn "the age identity ${AGE_IDENTITY_FILE} is missing — restores need the identity matching MAL_BACKUP_AGE_RECIPIENT; keep it with your restore procedure"
+    else
+        command -v age-keygen >/dev/null || die "--backup-encrypt needs age-keygen on the host — install the 'age' package, then re-run"
+        age-keygen -o "${AGE_IDENTITY_FILE}" 2>/dev/null
+        chmod 600 "${AGE_IDENTITY_FILE}"
+        AGE_RECIPIENT="$(grep -E '^# public key:' "${AGE_IDENTITY_FILE}" | awk '{print $NF}')"
+        [ -n "${AGE_RECIPIENT}" ] || die "age-keygen produced no public key in ${AGE_IDENTITY_FILE}"
+        env_add MAL_BACKUP_AGE_RECIPIENT "${AGE_RECIPIENT}"
+        AGE_MINTED=1
+        {
+            echo ""
+            echo "# Backup age identity (issue #147): the private key matching MAL_BACKUP_AGE_RECIPIENT"
+            echo "# lives at ${AGE_IDENTITY_FILE}. Restores use it via:"
+            echo "#   MAL_BACKUP_AGE_IDENTITY=${AGE_IDENTITY_FILE} make restore-check"
+        } >>"${CRED_FILE}"
+        chmod 600 "${CRED_FILE}"
+        say "backup encryption provisioned (age recipient ${AGE_RECIPIENT})"
+    fi
+fi
+if [ -n "${BACKUP_OFFHOST}" ]; then
+    env_add MAL_BACKUP_OFFHOST_CMD "rclone copy \"\$1\" ${BACKUP_OFFHOST}"
+    env_add MAL_BACKUP_RCLONE_DIR "${DEPLOY_DIR}/rclone"
+    RCLONE_CONF="${DEPLOY_DIR}/rclone/rclone.conf"
+    mkdir -p "${DEPLOY_DIR}/rclone"
+    if [ ! -f "${RCLONE_CONF}" ]; then
+        REMOTE_NAME="${BACKUP_OFFHOST%%:*}"
+        cat >"${RCLONE_CONF}" <<RCLONE_EOF
+# rclone remotes for the pg-backup off-host copy (issue #147). The
+# sidecar mounts this file read-only (RCLONE_CONFIG points at it), so
+# remote credentials live here — never in MAL_BACKUP_OFFHOST_CMD,
+# where docker compose config / docker inspect output would show
+# them. Fill in the credentials for the remote below; until then the
+# off-host copy fails and alerts, it does not silently skip.
+[${REMOTE_NAME}]
+type = s3
+provider = Other
+access_key_id = REPLACE-ME
+secret_access_key = REPLACE-ME
+endpoint =
+RCLONE_EOF
+        chmod 600 "${RCLONE_CONF}"
+        warn "wrote ${RCLONE_CONF} from a template — fill in the '${REMOTE_NAME}' remote's credentials before the first nightly run"
+    fi
+    say "backup off-host copy provisioned (${BACKUP_OFFHOST})"
+fi
+if [ -n "${BACKUP_ALERT_WEBHOOK}" ]; then
+    env_add MAL_BACKUP_ALERT_WEBHOOK "${BACKUP_ALERT_WEBHOOK}"
+    say "backup failure alerting provisioned (webhook)"
+fi
+if [ "${BACKUP_ENCRYPT}" = 1 ] || [ -n "${BACKUP_OFFHOST}" ]; then
+    # Restore rehearsal on a schedule (issue #147): a weekly cron.d
+    # entry restores the newest dump into a throwaway Postgres and
+    # runs the Ledger fold check, unattended.
+    CRON_FILE=/etc/cron.d/malxchange-restore-check
+    if [ -w /etc/cron.d ]; then
+        {
+            echo "# malxchange restore rehearsal (issue #147) — weekly; installed by install.sh."
+            echo "MAL_BACKUP_DIR=${DEPLOY_DIR}/backups"
+            [ -f "${AGE_IDENTITY_FILE}" ] && echo "MAL_BACKUP_AGE_IDENTITY=${AGE_IDENTITY_FILE}"
+            echo "30 4 * * 0 root cd ${REPO_ROOT} && make restore-check >>/var/log/malxchange-restore-check.log 2>&1"
+        } >"${CRON_FILE}"
+        chmod 644 "${CRON_FILE}"
+        say "restore rehearsal scheduled weekly (Sun 04:30 UTC, ${CRON_FILE})"
+    else
+        warn "cannot write /etc/cron.d — schedule the restore rehearsal manually: MAL_BACKUP_DIR=${DEPLOY_DIR}/backups make -C ${REPO_ROOT} restore-check"
+    fi
+fi
+
 # ------------------------------------------------------------------- boot
 say "building images"
 (cd "${DEPLOY_DIR}" && docker compose -f docker-compose.yaml build)
@@ -176,7 +271,7 @@ esac
 
 say "verifying services"
 FAILED=0
-for svc in postgres redpanda redpanda-console api exchange market wallet admin-api admin caddy pg-backup; do
+for svc in postgres redpanda redpanda-console api exchange market wallet admin-api admin caddy pg-backup pg-backup-watchdog; do
     STATE="$(cd "${DEPLOY_DIR}" && docker compose -f docker-compose.yaml ps "$svc" --format '{{.State}} {{.Health}}' 2>/dev/null | head -1)"
     case "${STATE}" in
         running*|exited*) printf '  %-16s %s\n' "$svc" "${STATE}";;
@@ -201,6 +296,9 @@ cat <<SUMMARY
   credentials       ${CRED_FILE} (root-only)
   environment       ${ENV_FILE}
   backups           ${DEPLOY_DIR}/backups (nightly 03:00 UTC, keep 14)
+$(if [ "${BACKUP_ENCRYPT}" = 1 ]; then echo "  backup encryption age — recipient in ${ENV_FILE}, identity at ${AGE_IDENTITY_FILE}"; else echo "  backup encryption OFF — re-run with --backup-encrypt (dumps hold KYC images + TOTP secrets)"; fi)
+$(if [ -n "${BACKUP_OFFHOST}" ]; then echo "  backup off-host   ${BACKUP_OFFHOST} (rclone config: ${DEPLOY_DIR}/rclone/rclone.conf)"; else echo "  backup off-host   OFF — re-run with --backup-offhost s3:bucket/path (backups share this host's fate)"; fi)
+$(if [ -n "${BACKUP_ALERT_WEBHOOK}" ]; then echo "  backup alerting   webhook (run failures + stale-backup watchdog)"; fi)
 
 $(if [ "${WITH_CHAINS}" = 1 ]; then echo "  chain nodes     ENABLED (simnet by default; set MAL_CHAIN_NET=mainnet + MAL_WALLET_NET=mainnet in ${ENV_FILE} for mainnet)"; else echo "  chain nodes     disabled — re-run with --with-chains to enable btcd/ltcd (simnet by default; mainnet wants 100GB+ disk)"; fi)
 
@@ -215,3 +313,14 @@ $(if [ "${WITH_CHAINS}" = 1 ]; then echo "  chain nodes     ENABLED (simnet by d
     3. Key ceremony before accepting real deposits (issue #22 runbook).
 
 SUMMARY
+
+if [ "${AGE_MINTED}" = 1 ]; then
+    # Issue #147: the age identity is printed exactly once, here —
+    # it is also stored root-only at ${AGE_IDENTITY_FILE}, and a copy
+    # must live off this host with the restore procedure. Without it,
+    # encrypted dumps cannot be restored.
+    say "backup age identity — printed ONCE; keep a copy off this host"
+    cat "${AGE_IDENTITY_FILE}"
+    echo "  (stored root-only at ${AGE_IDENTITY_FILE}; restores use it via"
+    echo "   MAL_BACKUP_AGE_IDENTITY=${AGE_IDENTITY_FILE} make restore-check)"
+fi

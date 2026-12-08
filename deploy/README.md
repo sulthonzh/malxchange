@@ -121,6 +121,16 @@ the pool behind it.
 ## Installer (production, single host)
 
     sudo install/install.sh --domain exchange.example.com [--with-chains]
+                            [--backup-encrypt] [--backup-offhost s3:bucket/path]
+                            [--backup-alert-webhook https://hooks.example/…]
+
+With a `--backup-*` flag set, the installer also provisions the
+backup hooks (issue #147): `--backup-encrypt` mints an age keypair
+(recipient into `.env`, identity printed once and stored root-only),
+`--backup-offhost` writes the off-host command plus an rclone config
+template under `deploy/rclone/`, `--backup-alert-webhook` sets the
+failure webhook, and a weekly `/etc/cron.d/malxchange-restore-check`
+entry schedules the restore rehearsal.
 
 Preflight (docker, compose, disk, ports 80/443) → generate/preserve
 `.env` secrets (root-only copy under `/root/malxchange/credentials.txt`)
@@ -148,25 +158,49 @@ authenticator secrets, so the shipped defaults are the floor, not the
 goal (issue #91):
 
 - **Encryption at rest** — set `MAL_BACKUP_AGE_RECIPIENT` (an age
-  public key) and dumps are stored as `*.dump.age`; or set
-  `MAL_BACKUP_ENCRYPT_PASSPHRASE` for the openssl fallback (`*.enc`).
-  Requested-but-unavailable encryption fails the run and alerts; the
-  plain dump is retained on-host only and is never copied off-host.
+  public key) and dumps are stored as `*.dump.age`. The public key is
+  safe in the environment; the matching identity lives with the
+  restore procedure (`MAL_BACKUP_AGE_IDENTITY` for `make
+  restore-check`). This is the only encryption path wired into the
+  sidecar since issue #147: the openssl passphrase fallback put a
+  plaintext secret in the container environment, readable by anyone
+  with host docker access, so `MAL_BACKUP_ENCRYPT_PASSPHRASE` is no
+  longer interpolated there — it survives only host-side, to decrypt
+  legacy `*.enc` dumps during a restore. Requested-but-unavailable
+  encryption fails the run and alerts; it never silently writes a
+  plain dump. `install.sh --backup-encrypt` mints the keypair for
+  you (identity printed once, stored root-only).
 - **Off-host copy** — `MAL_BACKUP_OFFHOST_CMD` runs after each dump
   with the dump path as `$1`, e.g.
-  `rclone copy "$1" s3:mybucket/malxchange-backups`. Until this is
-  set, backups share the host's fate.
+  `rclone copy "$1" s3:mybucket/malxchange-backups`. rclone reads
+  its remotes from `MAL_BACKUP_RCLONE_DIR/rclone.conf` (default
+  `deploy/rclone/rclone.conf`), mounted read-only into the sidecar
+  with `RCLONE_CONFIG` pointing at it (issue #147) — remote
+  credentials live in that file, never in the command string, where
+  `docker compose config` would show them. Until the off-host copy
+  is set, backups share the host's fate. `install.sh
+  --backup-offhost s3:bucket/path` provisions the command and a
+  config template.
 - **Failure alerting** — `MAL_BACKUP_ALERT_WEBHOOK` receives a JSON
   `{"text": …}` POST on any failure (dump, encryption, off-host
   copy). The sidecar's healthcheck also turns unhealthy when no dump
-  newer than 26h exists.
+  newer than 26h exists, and the `pg-backup-watchdog` companion
+  watches that same freshness from outside the backup loop: when the
+  newest dump goes stale it POSTs the same alert shape (once per
+  episode, daily while stale), so a wedged or crash-looped sidecar
+  is not silent (issue #147). `install.sh --backup-alert-webhook
+  <url>` provisions the webhook.
 - **Restore rehearsal** — `make restore-check` restores the newest
   dump into a throwaway Postgres, asserts all five service schemas
   exist, and runs the Ledger fold check (Ledger balances == Journal
   fold, the `wallet.VerifyFold` invariant). Run it after changing any
-  backup setting and on a schedule; a manual restore is the same
-  shape: decrypt if needed, `pg_restore` into the target database,
-  then verify the fold through the admin reconcile surface.
+  backup setting and on a schedule; an installer run with any
+  `--backup-*` flag writes a weekly cron.d entry
+  (`/etc/cron.d/malxchange-restore-check`, Sun 04:30 UTC) so the
+  rehearsal runs unattended (issue #147). A manual restore is the
+  same shape: decrypt if needed, `pg_restore` into the target
+  database, then verify the fold through the admin reconcile
+  surface.
 
 ### Locked-out super-admin (break-glass)
 

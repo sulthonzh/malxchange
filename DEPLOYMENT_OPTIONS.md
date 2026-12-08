@@ -80,6 +80,9 @@ environment — nothing is hardcoded to the in-compose service names
 ```bash
 MAL_PG_HOST=<managed-pg-host>        # port via MAL_PG_PORT
 MAL_PG_SSLMODE=require               # or verify-full with a CA bundle
+MAL_PG_SSLROOTCERT=/path/ca.pem      # CA bundle for verify-ca/verify-full
+                                     # against a private CA (issue #148);
+                                     # empty keeps the system roots
 MAL_PG_MAX_CONNS=8                   # per service; mind the plan's cap
 MAL_KAFKA_SEEDS=<broker1>:<port>,<broker2>:<port>
 MAL_KAFKA_TLS=true                   # managed Kafka is TLS + SASL
@@ -88,7 +91,14 @@ MAL_KAFKA_TLS=true                   # managed Kafka is TLS + SASL
 
 The same variables work on the single-host stack (their defaults are
 the in-compose endpoints), so Option A and Option B differ only in
-`.env` values and which compose services you start.
+`.env` values and the split overlay you add: `compose.split.yaml`
+moves the in-compose Postgres/Redpanda behind a profile the split
+deploy never activates and drops the services' data-plane
+`depends_on`, so starting the stack no longer boots a local data
+plane (issue #148). pg-backup moves behind the `backup` profile
+under the overlay — managed Postgres usually ships its own backups;
+enable it (`--profile backup`) and it dumps the managed database,
+because its `PGHOST`/`PGPORT` come from the same `.env` knobs.
 
 ### Architecture
 
@@ -155,10 +165,12 @@ the in-compose endpoints), so Option A and Option B differ only in
 
 # 2. Aiven: create Postgres + Kafka services, note connection strings
 
-# 3. On the VPS: update deploy/.env with Aiven credentials
-#    and docker-compose.yaml with Aiven hosts, then:
+# 3. On the VPS: put the Aiven credentials in deploy/.env (step 2's
+#    endpoints + the per-service passwords), then start ONLY the app
+#    services via the split overlay — no local Postgres/Redpanda is
+#    booted (issue #148):
 cd /root/malxchange/deploy
-docker compose -f docker-compose.yaml up -d
+docker compose -f docker-compose.yaml -f compose.split.yaml up -d
 ```
 
 ---

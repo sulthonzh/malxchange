@@ -1,0 +1,47 @@
+# Option B split overlay (DEPLOYMENT_OPTIONS.md "Option B", issue
+# #148). The base file's x-service anchor pins every Go service to the
+# in-compose data plane (depends_on postgres/redpanda healthy +
+# redpanda-setup completed), so starting "only the five services"
+# used to boot ~2.3 GB of idle local Postgres/Redpanda alongside
+# them — the documented "differ only in .env values" split did not
+# exist at the topology layer. This overlay makes it real:
+#
+#   docker compose -f docker-compose.yaml -f compose.split.yaml up -d
+#
+# with MAL_PG_HOST / MAL_PG_SSLMODE (+ MAL_PG_SSLROOTCERT for a
+# private CA) and MAL_KAFKA_SEEDS / MAL_KAFKA_TLS pointed at the
+# managed endpoints in deploy/.env. The data-plane services move
+# behind the `local-data` profile (never activated in a split
+# deploy, so they are not started), and the five Go services lose
+# their data-plane depends_on (!reset — the intra-app dependencies
+# admin→admin-api and web→api are NOT part of the anchor and stay).
+#
+# pg-backup moves behind the `backup` profile: managed Postgres
+# usually ships its own backups, so the sidecar is opt-in here; when
+# enabled (`--profile backup`) its PGHOST/PGPORT come from the same
+# .env knobs, so it dumps the managed database, not a local one.
+# The chains profile (btcd/ltcd) is unaffected.
+services:
+  postgres:
+    profiles: ["local-data"]
+  redpanda:
+    profiles: ["local-data"]
+  redpanda-setup:
+    profiles: ["local-data"]
+  redpanda-console:
+    profiles: ["local-data"]
+
+  api:
+    depends_on: !reset null
+  exchange:
+    depends_on: !reset null
+  market:
+    depends_on: !reset null
+  wallet:
+    depends_on: !reset null
+  admin-api:
+    depends_on: !reset null
+
+  pg-backup:
+    profiles: ["backup"]
+    depends_on: !reset null

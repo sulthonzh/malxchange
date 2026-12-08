@@ -113,10 +113,9 @@ func (r *RPC) BuildSign(ctx context.Context, acct *keys.Account, inputs []Utxo, 
 		return nil, fmt.Errorf("build %s: outputs %d >= inputs %d", r.family, outSum, inSum)
 	}
 
-	// vsize estimate for the fee: standard p2wpkh math (68 vB per
-	// input, 31 per output incl. change, 11 overhead) — accurate
+	// vsize estimate for the fee: standard p2wpkh math — accurate
 	// because every input and the change output are p2wpkh.
-	vsize := int64(11 + 68*len(inputs) + 31*(len(outputs)+1))
+	vsize := vsizeEstimate(len(inputs), len(outputs))
 	fee := vsize * feeSatPerVByte
 	if fee >= inSum-outSum {
 		return nil, fmt.Errorf("build %s: fee %d exceeds remainder %d", r.family, fee, inSum-outSum)
@@ -157,6 +156,37 @@ func (r *RPC) BuildSign(ctx context.Context, acct *keys.Account, inputs []Utxo, 
 		FeeSat: inSum - outSumOf(tx),
 		Vsize:  vsizeOf(tx),
 	}, nil
+}
+
+// vsizeEstimate is the P2WPKH vsize formula BuildSign fees are
+// computed from: 68 vB per input, 31 vB per output (the +1 output
+// is the change BuildSign adds when the remainder clears the dust
+// floor), 11 vB overhead.
+func vsizeEstimate(numInputs, numOutputs int) int64 {
+	return int64(11 + 68*numInputs + 31*(numOutputs+1))
+}
+
+// EstimateFeeSat returns the fee BuildSign will target for a
+// transaction spending numInputs UTXOs to numOutputs payment
+// outputs at the given rate — the figure a caller that must name
+// its output total before building (a sweep paying its fee out of
+// the swept amount) reserves against.
+func EstimateFeeSat(numInputs, numOutputs int, feeSatPerVByte int64) int64 {
+	if feeSatPerVByte < 1 {
+		feeSatPerVByte = 1
+	}
+	return vsizeEstimate(numInputs, numOutputs) * feeSatPerVByte
+}
+
+// SweepFeeReserveSat is the amount a UTXO sweep holds back from
+// its single consolidation output: the estimated fee for the input
+// count, plus one dust floor of margin. BuildSign refuses a build
+// whose fee meets the remainder, so the reserve must exceed the
+// fee; the margin comes back to the same destination as the
+// change output, so the recorded fee stays the built
+// transaction's true fee.
+func SweepFeeReserveSat(numInputs int, feeSatPerVByte int64) int64 {
+	return EstimateFeeSat(numInputs, 1, feeSatPerVByte) + dustFloor
 }
 
 // Broadcast submits a signed raw tx, returning its txid.

@@ -587,7 +587,21 @@ func driveSweep(ctx context.Context, db Pool, s *Senders, coin Coin, id, address
 				Branch:   0, Idx: uint32(idx),
 			})
 		}
-		built, err := rpc.BuildSign(ctx, acct, inputs, []btc.Output{{Address: hot, Satoshis: amount.Shift(8).IntPart()}}, rate, hot)
+		// The sweep pays its own fee out of the swept amount (fees
+		// absorbed, ADR-0008): the sweep amount is the address's
+		// full balance, so the consolidation output is the balance
+		// minus the fee reserve — the UTXO mirror of the native
+		// fee allowance below. BuildSign needs the outputs strictly
+		// below the inputs; without the carve-out a full-balance
+		// sweep could never build (issue #158). The reserve's dust
+		// margin returns to the same hot address as the change
+		// output, so the hot wallet nets amount − actual fee and
+		// the sweep records the built transaction's true fee.
+		send := amount.Shift(8).IntPart() - btc.SweepFeeReserveSat(len(inputs), rate)
+		if send <= 0 {
+			return failSweep(ctx, db, id, from, errors.New("balance too small to sweep after fee"))
+		}
+		built, err := rpc.BuildSign(ctx, acct, inputs, []btc.Output{{Address: hot, Satoshis: send}}, rate, hot)
 		if err != nil {
 			return failSweep(ctx, db, id, from, err)
 		}
